@@ -2,6 +2,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
 from pathlib import Path
 import re
+import time
 
 import pandas as pd
 import xlsxwriter
@@ -89,7 +90,38 @@ def recuperar_pagina_analitico(
 # LOGIN
 # ==========================================================
 
-def login(page, token, log=None):
+def _esperar_login_ou_mfa(page, timeout_ms=60000) -> bool:
+    """Retorna True quando a tela pede MFA e False quando já autenticou."""
+    campo_mfa = page.get_by_role("textbox", name="Digite o código MFA:")
+    link_financeiro = page.get_by_role("link", name="Financeiro")
+    limite = time.monotonic() + timeout_ms / 1000
+    while time.monotonic() < limite:
+        if campo_mfa.is_visible():
+            return True
+        if link_financeiro.is_visible():
+            return False
+        page.wait_for_timeout(500)
+    raise TimeoutError("O Fraction não concluiu o login nem solicitou MFA.")
+
+
+def _solicitar_token_mfa(solicitar_token, motivo: str) -> str:
+    if solicitar_token is None:
+        raise RuntimeError(motivo)
+    token = solicitar_token(motivo)
+    if not str(token or "").strip():
+        raise RuntimeError("O Token MFA é necessário para continuar.")
+    return str(token).strip()
+
+
+def login(
+    page,
+    token="",
+    log=None,
+    solicitar_token=None,
+    *,
+    usar_token_inicial=True,
+    motivo_token=None,
+):
 
     _log(log, "Realizando login...")
 
@@ -110,20 +142,25 @@ def login(page, token, log=None):
         name="Login"
     ).click()
 
-    page.get_by_role(
-        "textbox",
-        name="Digite o código MFA:"
-    ).wait_for(timeout=60000)
+    mfa_solicitado = _esperar_login_ou_mfa(page)
+    if mfa_solicitado:
+        token_atual = str(token or "").strip() if usar_token_inicial else ""
+        if not token_atual:
+            motivo = motivo_token or (
+                "O Fraction solicitou um Token MFA para entrar. "
+                "Informe o token para continuar."
+            )
+            token_atual = _solicitar_token_mfa(solicitar_token, motivo)
+        _log(log, "O Fraction solicitou Token MFA; validando o código informado.")
+        page.get_by_role(
+            "textbox",
+            name="Digite o código MFA:"
+        ).fill(token_atual)
 
-    page.get_by_role(
-        "textbox",
-        name="Digite o código MFA:"
-    ).fill(token)
-
-    page.get_by_role(
-        "button",
-        name="Validar"
-    ).click()
+        page.get_by_role(
+            "button",
+            name="Validar"
+        ).click()
 
     page.get_by_role(
         "link",
@@ -276,6 +313,7 @@ def executar(
     callback=None,
     arquivo_callback=None,
     log=None,
+    solicitar_token=None,
 ):
 
     arquivos = []
@@ -300,7 +338,12 @@ def executar(
             # -----------------------------
             # LOGIN (APENAS UMA VEZ)
             # -----------------------------
-            login(page, token, log=log)
+            login(
+                page,
+                token,
+                log=log,
+                solicitar_token=solicitar_token,
+            )
 
             data = data_inicial
             contador = 1
@@ -415,6 +458,32 @@ def executar(
                             page,
                             log=log,
                         )
+
+                        campo_usuario = page.get_by_role(
+                            "textbox", name="Usuário"
+                        )
+                        campo_mfa = page.get_by_role(
+                            "textbox", name="Digite o código MFA:"
+                        )
+                        if campo_usuario.is_visible() or campo_mfa.is_visible():
+                            _log(
+                                log,
+                                "A sessão Fraction foi encerrada durante a recuperação. "
+                                "Será necessário entrar novamente; se o sistema pedir, "
+                                "solicitarei um novo Token MFA.",
+                            )
+                            login(
+                                page,
+                                "",
+                                log=log,
+                                solicitar_token=solicitar_token,
+                                usar_token_inicial=False,
+                                motivo_token=(
+                                    "A sessão do Fraction foi encerrada durante a "
+                                    "recuperação. O token MFA é necessário novamente "
+                                    "para retomar a extração."
+                                ),
+                            )
 
                         tentativa += 1
 
@@ -811,6 +880,7 @@ def executar_extracao_e_filtragem(
     atualizar_extracao=None,
     atualizar_tratamento=None,
     log=None,
+    solicitar_token=None,
 ):
     arquivos_filtrados = []
     futuros = []
@@ -848,6 +918,7 @@ def executar_extracao_e_filtragem(
             callback=callback_extracao,
             arquivo_callback=callback_arquivo,
             log=log,
+            solicitar_token=solicitar_token,
         )
 
         for futuro in futuros:

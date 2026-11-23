@@ -1,4 +1,8 @@
+import queue
+import threading
 from datetime import date, timedelta
+from pathlib import Path
+from threading import Lock
 
 import streamlit as st
 
@@ -22,9 +26,162 @@ from utils.logs import criar_logger_execucao
 CHAVE_ACAO = "visual_analitico_acao_em_execucao"
 CHAVE_STATUS_EXTRACAO = "visual_analitico_status_extracao"
 CHAVE_STATUS_UNIFICACAO = "visual_analitico_status_unificacao"
+CHAVE_JOB_EXTRACAO = "visual_analitico_job_extracao"
+CHAVE_TOKEN_INICIAL = "visual_analitico_token_inicial_pendente"
+CHAVE_TOKEN_WIDGET = "baixar_relatorios_analitico_token_mfa"
+CHAVE_TOKEN_WIDGET_EXECUCAO = "baixar_relatorios_analitico_token_mfa_execucao"
 
 ACAO_EXTRACAO = "extracao"
 ACAO_UNIFICACAO = "unificacao"
+
+
+def _snapshot_job_extracao(job: dict) -> dict:
+    with job["lock"]:
+        return {
+            chave: valor
+            for chave, valor in job.items()
+            if chave not in {"lock", "thread", "token_queue"}
+        }
+
+
+def _iniciar_job_extracao(data_inicial, data_final, token_inicial: str, log, caminho_log: Path) -> dict:
+    token_queue = queue.Queue()
+    job = {
+        "lock": Lock(),
+        "token_queue": token_queue,
+        "thread": None,
+        "status": "executando",
+        "fase": "login",
+        "motivo_token": "",
+        "atual": 0,
+        "total": (data_final - data_inicial).days + 1,
+        "data": None,
+        "caminho_log": str(caminho_log),
+        "resultado": None,
+        "erro": "",
+    }
+
+    def atualizar(**valores) -> None:
+        with job["lock"]:
+            job.update(valores)
+
+    def solicitar_token(motivo: str) -> str:
+        log(motivo)
+        atualizar(fase="aguardando_token", motivo_token=motivo)
+        token = token_queue.get()
+        atualizar(fase="executando", motivo_token="")
+        log("Token MFA recebido; retomando o processo.")
+        return token
+
+    def atualizar_extracao(atual, total, data) -> None:
+        atualizar(fase="extracao", atual=atual, total=total, data=data)
+
+    def atualizar_tratamento(atual, total, mensagem) -> None:
+        atualizar(fase="tratamento", atual=atual, total=total, data=mensagem)
+
+    def executar_job() -> None:
+        try:
+            resultado = executar_extracao_e_filtragem(
+                data_inicial=data_inicial,
+                data_final=data_final,
+                token=token_inicial,
+                atualizar_extracao=atualizar_extracao,
+                atualizar_tratamento=atualizar_tratamento,
+                solicitar_token=solicitar_token,
+                log=log,
+            )
+            atualizar(status="concluido", fase="concluido", resultado=resultado)
+        except Exception as erro_execucao:
+            mensagem = f"{type(erro_execucao).__name__}: {erro_execucao}"
+            log(f"Erro: {mensagem}")
+            atualizar(status="erro", fase="erro", erro=mensagem)
+
+    thread = threading.Thread(
+        target=executar_job,
+        name="extracao-relatorio-analitico",
+        daemon=True,
+    )
+    job["thread"] = thread
+    log("Iniciando extração do relatório analítico.")
+    log(
+        "Período: "
+        f"{data_inicial.strftime('%d/%m/%Y')} a {data_final.strftime('%d/%m/%Y')}."
+    )
+    thread.start()
+    return job
+
+
+def _renderizar_log_arquivo(caminho: str, chave: str) -> None:
+    with st.expander(
+        "Log detalhado",
+        expanded=False,
+        key=chave,
+        width="stretch",
+    ):
+        st.caption(f"Arquivo: {caminho}")
+        try:
+            linhas = Path(caminho).read_text(
+                encoding="utf-8",
+                errors="replace",
+            ).splitlines()
+            st.code("\n".join(linhas[-150:]), language=None, wrap_lines=True)
+        except OSError as erro_log:
+            st.caption(f"Não foi possível ler o log: {erro_log}")
+
+
+@st.fragment(run_every=1)
+def _monitorar_job_extracao(job: dict) -> None:
+    estado = _snapshot_job_extracao(job)
+    if estado["status"] != "executando":
+        st.session_state[CHAVE_ACAO] = None
+        if estado["status"] == "concluido":
+            resultado = estado["resultado"] or {}
+            st.session_state[CHAVE_STATUS_EXTRACAO] = {
+                "tipo": "success",
+                "mensagem": (
+                    "Extração e filtragem concluídas. "
+                    f"{len(resultado.get('arquivos_filtrados', []))} "
+                    "base(s) diária(s) preparada(s)."
+                ),
+            }
+        else:
+            st.session_state[CHAVE_STATUS_EXTRACAO] = {
+                "tipo": "error",
+                "mensagem": f"A extração do relatório analítico foi interrompida: {estado['erro']}",
+            }
+        st.rerun(scope="app")
+
+    if estado["fase"] == "aguardando_token":
+        st.warning(estado["motivo_token"] or "O token MFA é necessário para continuar.")
+        with st.form("baixar_relatorios_analitico_form_token_mfa"):
+            token = st.text_input(
+                "Token MFA",
+                type="password",
+                max_chars=6,
+                placeholder="Digite o código MFA",
+                key=CHAVE_TOKEN_WIDGET_EXECUCAO,
+                width=LARGURA_COMPONENTE,
+            )
+            enviar_token = st.form_submit_button("Enviar token", width=LARGURA_BOTAO)
+        if enviar_token:
+            if token.strip():
+                job["token_queue"].put(token.strip())
+            else:
+                st.warning("Informe o token MFA para retomar a execução.")
+    elif CHAVE_TOKEN_WIDGET_EXECUCAO in st.session_state:
+        st.session_state.pop(CHAVE_TOKEN_WIDGET_EXECUCAO, None)
+
+    if estado["fase"] in {"extracao", "tratamento"} and estado["total"]:
+        atual = min(estado["atual"], estado["total"])
+        descricao = estado["data"]
+        st.progress(
+            atual / estado["total"],
+            text=f"{descricao or 'Processando'} ({atual}/{estado['total']})",
+        )
+    _renderizar_log_arquivo(
+        estado["caminho_log"],
+        "baixar_relatorios_analitico_log_execucao",
+    )
 
 
 def _normalizar_periodo(
@@ -92,6 +249,8 @@ def _agendar_acao(
     acao: str,
     chave_status: str,
 ) -> None:
+    if acao == ACAO_EXTRACAO:
+        st.session_state.pop(CHAVE_JOB_EXTRACAO, None)
     st.session_state[
         chave_status
     ] = None
@@ -105,6 +264,35 @@ def _agendar_acao(
 
 def renderizar_baixar_relatorios_analitico() -> None:
     _inicializar_estado()
+    token_inicial_pendente = st.session_state.pop(CHAVE_TOKEN_INICIAL, None)
+    if token_inicial_pendente is not None:
+        st.session_state.pop(CHAVE_TOKEN_WIDGET, None)
+
+    job_existente = st.session_state.get(CHAVE_JOB_EXTRACAO)
+    if (
+        st.session_state.get(CHAVE_ACAO) == ACAO_EXTRACAO
+        and job_existente
+        and job_existente.get("status") != "executando"
+    ):
+        st.session_state[CHAVE_ACAO] = None
+        if job_existente["status"] == "concluido":
+            resultado = job_existente.get("resultado") or {}
+            st.session_state[CHAVE_STATUS_EXTRACAO] = {
+                "tipo": "success",
+                "mensagem": (
+                    "Extração e filtragem concluídas. "
+                    f"{len(resultado.get('arquivos_filtrados', []))} "
+                    "base(s) diária(s) preparada(s)."
+                ),
+            }
+        else:
+            st.session_state[CHAVE_STATUS_EXTRACAO] = {
+                "tipo": "error",
+                "mensagem": (
+                    "A extração do relatório analítico foi interrompida: "
+                    f"{job_existente.get('erro', 'erro não informado')}"
+                ),
+            }
 
     acao_em_execucao = (
         st.session_state[
@@ -170,10 +358,7 @@ def renderizar_baixar_relatorios_analitico() -> None:
         type="password",
         max_chars=6,
         placeholder="Digite o código MFA",
-        key=(
-            "baixar_relatorios_analitico_"
-            "token_mfa"
-        ),
+        key=CHAVE_TOKEN_WIDGET,
         width=LARGURA_COMPONENTE,
     )
 
@@ -192,15 +377,11 @@ def renderizar_baixar_relatorios_analitico() -> None:
     )
 
     if iniciar_extracao:
-        if not token.strip():
-            error(
-                "Informe o Token MFA."
-            )
-        else:
-            _agendar_acao(
-                ACAO_EXTRACAO,
-                CHAVE_STATUS_EXTRACAO,
-            )
+        st.session_state[CHAVE_TOKEN_INICIAL] = token.strip()
+        _agendar_acao(
+            ACAO_EXTRACAO,
+            CHAVE_STATUS_EXTRACAO,
+        )
 
     area_extracao = st.container()
 
@@ -209,6 +390,12 @@ def renderizar_baixar_relatorios_analitico() -> None:
             _renderizar_status(
                 CHAVE_STATUS_EXTRACAO
             )
+            job_extracao = st.session_state.get(CHAVE_JOB_EXTRACAO)
+            if job_extracao and job_extracao.get("status") != "executando":
+                _renderizar_log_arquivo(
+                    job_extracao["caminho_log"],
+                    "baixar_relatorios_analitico_log_final",
+                )
 
 
     st.divider(
@@ -370,104 +557,22 @@ def renderizar_baixar_relatorios_analitico() -> None:
     # antes de iniciar qualquer operação pesada.
 
     if acao_em_execucao == ACAO_EXTRACAO:
-        with area_extracao:
-            _, log_visual = criar_painel_execucao(
-                "logs_baixar_relatorios_analitico"
-            )
-            log, _ = criar_logger_execucao(
+        job_extracao = st.session_state.get(CHAVE_JOB_EXTRACAO)
+        if not job_extracao:
+            log, caminho_log = criar_logger_execucao(
                 "baixar_relatorios_analitico",
-                log_visual,
                 rotulo="extracao",
             )
-
-            try:
-                log(
-                    "Iniciando extração do relatório analítico."
-                )
-                log(
-                    "Período: "
-                    f"{data_extracao_inicial.strftime('%d/%m/%Y')} "
-                    "a "
-                    f"{data_extracao_final.strftime('%d/%m/%Y')}."
-                )
-
-                def atualizar_extracao(
-                    atual,
-                    total,
-                    data,
-                ):
-                    log(
-                        "Extraindo "
-                        f"{data.strftime('%d/%m/%Y')} "
-                        f"({atual}/{total})."
-                    )
-
-                def atualizar_tratamento(
-                    atual,
-                    total,
-                    mensagem,
-                ):
-                    log(
-                        f"{mensagem} "
-                        f"({atual}/{total})."
-                    )
-
-                with st.spinner(
-                    "Extraindo e filtrando bases..."
-                ):
-                    resultado = (
-                        executar_extracao_e_filtragem(
-                            data_inicial=(
-                                data_extracao_inicial
-                            ),
-                            data_final=(
-                                data_extracao_final
-                            ),
-                            token=token.strip(),
-                            atualizar_extracao=(
-                                atualizar_extracao
-                            ),
-                            atualizar_tratamento=(
-                                atualizar_tratamento
-                            ),
-                            log=log,
-                        )
-                    )
-
-                st.session_state[
-                    CHAVE_STATUS_EXTRACAO
-                ] = {
-                    "tipo": "success",
-                    "mensagem": (
-                        "Extração e filtragem concluídas. "
-                        f"{len(resultado['arquivos_filtrados'])} "
-                        "base(s) diária(s) preparada(s)."
-                    ),
-                }
-
-            except Exception as erro_execucao:
-                log(
-                    "Erro: "
-                    f"{type(erro_execucao).__name__}: "
-                    f"{erro_execucao}"
-                )
-
-                st.session_state[
-                    CHAVE_STATUS_EXTRACAO
-                ] = {
-                    "tipo": "error",
-                    "mensagem": (
-                        "A extração do relatório analítico "
-                        f"foi interrompida: {erro_execucao}"
-                    ),
-                }
-
-            finally:
-                st.session_state[
-                    CHAVE_ACAO
-                ] = None
-
-                st.rerun()
+            job_extracao = _iniciar_job_extracao(
+                data_extracao_inicial,
+                data_extracao_final,
+                token_inicial_pendente or "",
+                log,
+                caminho_log,
+            )
+            st.session_state[CHAVE_JOB_EXTRACAO] = job_extracao
+        with area_extracao:
+            _monitorar_job_extracao(job_extracao)
 
     if acao_em_execucao == ACAO_UNIFICACAO:
         arquivos = [
