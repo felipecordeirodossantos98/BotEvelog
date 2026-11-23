@@ -10,6 +10,7 @@ from utils.config import HEADLESS
 from utils.interface import (
     LARGURA_BOTAO,
     avisar_variaveis_faltantes,
+    criar_painel_execucao,
     error,
     warning,
 )
@@ -91,9 +92,12 @@ def renderizar_gerar_ordens_de_coleta_equipamentos(arquivos) -> None:
     if not iniciar:
         return
 
-    feedback = st.empty()
+    feedback, log_visual = criar_painel_execucao(
+        "logs_gerar_ordens_de_coleta_equipamentos"
+    )
     log, _ = criar_logger_execucao(
         "gerar_ordens_de_coleta_equipamentos",
+        log_visual,
         rotulo="execucao",
     )
 

@@ -4,6 +4,7 @@ from automacoes.baixar_danfes import executar_baixar_danfes
 from utils.interface import (
     LARGURA_BOTAO,
     avisar_variaveis_faltantes,
+    criar_painel_execucao,
 )
 from utils.logs import criar_logger_execucao
 
@@ -27,9 +28,8 @@ def renderizar_baixar_danfes(
     if not iniciar:
         return
 
-    feedback = st.empty()
-
-    log, _ = criar_logger_execucao("baixar_danfes")
+    feedback, log_visual = criar_painel_execucao("logs_baixar_danfes")
+    log, _ = criar_logger_execucao("baixar_danfes", log_visual)
 
     try:
         with st.spinner(

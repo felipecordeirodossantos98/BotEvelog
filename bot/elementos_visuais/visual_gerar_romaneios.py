@@ -45,6 +45,7 @@ from servicos.romaneios_finalizados import (
 from utils.interface import (
     LARGURA_BOTAO,
     avisar_variaveis_faltantes,
+    criar_painel_execucao,
     error,
     success,
     warning,
@@ -346,8 +347,10 @@ def _renderizar_atualizacao_fila(
     if not atualizar:
         return
 
+    _, log_visual = criar_painel_execucao("logs_gerar_romaneios")
     log, _ = criar_logger_execucao(
         "gerar_romaneios",
+        log_visual,
         rotulo=f"atualizar_fila_{sufixo_chave}",
     )
     fila = FilaRomaneiosEmissao(arquivo_fila)
@@ -677,8 +680,10 @@ def _renderizar_atualizacao_fila_entrada(arquivo_fila: Path) -> None:
     if not atualizar:
         return
 
+    _, log_visual = criar_painel_execucao("logs_gerar_romaneios")
     log, _ = criar_logger_execucao(
         "gerar_romaneios",
+        log_visual,
         rotulo="atualizar_fila_entrada",
     )
     fila = FilaRomaneiosEmissao(arquivo_fila)
@@ -1487,8 +1492,10 @@ def _renderizar_fila_romaneios(
     )
 
     if enviar and selecao_grupo is not None:
+        _, log_visual = criar_painel_execucao("logs_gerar_romaneios")
         log, _ = criar_logger_execucao(
             "gerar_romaneios",
+            log_visual,
             rotulo=f"processar_{sufixo_chave}",
         )
         try:
@@ -1695,8 +1702,12 @@ def _renderizar_fila_romaneios(
                 if not confirmar_impressao:
                     warning("Marque a confirmação para enviar o lote à impressora.")
                 else:
+                    _, log_visual = criar_painel_execucao(
+                        "logs_gerar_romaneios"
+                    )
                     log, _ = criar_logger_execucao(
                         "gerar_romaneios",
+                        log_visual,
                         rotulo=f"imprimir_{sufixo_chave}",
                     )
                     try:

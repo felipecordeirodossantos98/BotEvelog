@@ -5,6 +5,7 @@ from servicos.fraction import CredenciaisFractionInvalidasError
 from utils.interface import (
     LARGURA_BOTAO,
     avisar_variaveis_faltantes,
+    criar_painel_execucao,
     warning,
 )
 from utils.logs import criar_logger_execucao
@@ -29,9 +30,8 @@ def renderizar_buscar_tdes(
     if not iniciar:
         return
 
-    feedback = st.empty()
-
-    log, _ = criar_logger_execucao("buscar_tdes")
+    feedback, log_visual = criar_painel_execucao("logs_buscar_tdes")
+    log, _ = criar_logger_execucao("buscar_tdes", log_visual)
 
     try:
         arquivo.seek(0)

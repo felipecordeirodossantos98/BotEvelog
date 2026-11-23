@@ -30,6 +30,7 @@ from utils.interface import (
     LARGURA_BOTAO,
     LARGURA_COMPONENTE,
     avisar_variaveis_faltantes,
+    criar_painel_execucao,
     error,
     success,
     warning,
@@ -141,8 +142,12 @@ def renderizar_dar_entrada_pedidos() -> None:
             st.session_state.pop(CHAVE_ETIQUETAS_DRIVE, None)
             st.session_state.pop(CHAVE_RESULTADO, None)
             st.session_state.pop(CHAVE_CONFIRMACOES_DIVERGENCIAS, None)
+            _, log_visual = criar_painel_execucao(
+                "logs_dar_entrada_pedidos"
+            )
             log, _ = criar_logger_execucao(
                 "dar_entrada_pedidos",
+                log_visual,
                 rotulo="buscar_etiquetas_drive_entrada",
             )
             try:
@@ -237,8 +242,12 @@ def renderizar_dar_entrada_pedidos() -> None:
     if iniciar:
         st.session_state.pop(CHAVE_RESULTADO, None)
         st.session_state.pop(CHAVE_CONFIRMACOES_DIVERGENCIAS, None)
+        _, log_visual = criar_painel_execucao(
+            "logs_dar_entrada_pedidos"
+        )
         log, _ = criar_logger_execucao(
             "dar_entrada_pedidos",
+            log_visual,
             rotulo="dar_entrada_pedidos",
         )
         try:
@@ -524,8 +533,12 @@ def renderizar_dar_entrada_pedidos() -> None:
         disabled=not ctes_para_adicionar,
     )
     if adicionar:
+        _, log_visual = criar_painel_execucao(
+            "logs_dar_entrada_pedidos"
+        )
         log, _ = criar_logger_execucao(
             "dar_entrada_pedidos",
+            log_visual,
             rotulo="recebimento_remessa",
         )
         log(

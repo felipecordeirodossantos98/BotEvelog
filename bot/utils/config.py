@@ -89,6 +89,10 @@ API_KEY_MEUDANFE = _env("API_KEY_MEUDANFE")
 
 HEADLESS = _env_bool("HEADLESS", padrao=True)
 SLOW_MO_MS = _env_int("SLOW_MO_MS", 300)
+FRACTION_SESSOES_SIMULTANEAS = max(
+    1,
+    _env_int("FRACTION_SESSOES_SIMULTANEAS", 10),
+)
 
 
 # -----------------------------------------------------------------------------
@@ -111,6 +115,8 @@ RESULTADOS_PERFORMANCE = PASTA_RESULTADOS / "relatorios_performance"
 RESULTADOS_TDES = PASTA_RESULTADOS / "tdes"
 RESULTADOS_ENTRADA_PEDIDOS = PASTA_RESULTADOS / "entrada_pedidos"
 RESULTADOS_ROMANEIOS = PASTA_RESULTADOS / "romaneios"
+RESULTADOS_CONSULTA_TOMADOR = PASTA_RESULTADOS / "consulta_tomador"
+LOGS_CONSULTA_TOMADOR = PASTA_LOGS / "consulta_tomador"
 BASES_ROMANEIOS = RESULTADOS_ROMANEIOS / "bases"
 TEMPORARIOS_ROMANEIOS = RESULTADOS_ROMANEIOS / ".temporarios"
 

@@ -2,6 +2,8 @@ import re
 from datetime import datetime
 from pathlib import Path
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from threading import Lock
 
 import pandas as pd
 from playwright.sync_api import (
@@ -16,6 +18,7 @@ from servicos.fraction import (
 from utils.arquivos import salvar_planilha_reimportacao
 
 from utils.config import (
+    FRACTION_SESSOES_SIMULTANEAS,
     FRACTION_PASSWORD,
     FRACTION_USER,
     HEADLESS,
@@ -239,6 +242,155 @@ def processar_lote(page, codigos, numero_lote, pasta_bases):
     return caminho
 
 
+def _processar_lote_com_sessao(codigos, numero_lote, pasta_bases, log):
+    """Executa um lote independente em uma sessão própria do Fraction."""
+    with sync_playwright() as playwright:
+        browser = None
+        context = None
+        page = None
+
+        def fechar_sessao():
+            nonlocal browser, context, page
+            if context is not None:
+                try:
+                    context.close()
+                except Exception as erro:
+                    log(f"Lote {numero_lote}: erro ao fechar contexto: {erro}")
+            if browser is not None:
+                try:
+                    browser.close()
+                except Exception as erro:
+                    log(f"Lote {numero_lote}: erro ao fechar Chromium: {erro}")
+            browser = context = page = None
+
+        def abrir_sessao():
+            nonlocal browser, context, page
+            fechar_sessao()
+            ultimo_erro = None
+            for tentativa in range(1, MAX_TENTATIVAS_ABRIR_SESSAO + 1):
+                try:
+                    log(
+                        f"Lote {numero_lote}: abrindo sessão "
+                        f"({tentativa}/{MAX_TENTATIVAS_ABRIR_SESSAO})."
+                    )
+                    browser = playwright.chromium.launch(headless=HEADLESS)
+                    context = browser.new_context(accept_downloads=True)
+                    page = context.new_page()
+                    page.on(
+                        "pageerror",
+                        lambda erro: log(
+                            f"Lote {numero_lote}: erro JavaScript no Fraction: {erro}"
+                        ),
+                    )
+                    fazer_login(page)
+                    return
+                except Exception as erro:
+                    ultimo_erro = erro
+                    log(
+                        f"Lote {numero_lote}: falha ao abrir/autenticar: "
+                        f"{type(erro).__name__}: {erro}"
+                    )
+                    fechar_sessao()
+                    if tentativa < MAX_TENTATIVAS_ABRIR_SESSAO:
+                        time.sleep(2)
+            raise RuntimeError(
+                f"Lote {numero_lote}: não foi possível abrir uma sessão."
+            ) from ultimo_erro
+
+        def recuperar_sessao():
+            if page is None or browser is None:
+                abrir_sessao()
+                return
+            try:
+                if not browser.is_connected():
+                    abrir_sessao()
+                    return
+            except PlaywrightError:
+                abrir_sessao()
+                return
+            recuperar_sessao_fraction(
+                page,
+                log,
+                login_callback=lambda: fazer_login(page),
+            )
+
+        try:
+            ultimo_erro = None
+            for ciclo in range(1, MAX_CICLOS_SESSAO_POR_LOTE + 1):
+                if page is None or browser is None:
+                    try:
+                        abrir_sessao()
+                    except Exception as erro:
+                        ultimo_erro = erro
+                        continue
+                try:
+                    caminho = executar_com_retentativas_fraction(
+                        lambda: processar_lote(
+                            page, codigos, numero_lote, pasta_bases
+                        ),
+                        recuperar_sessao,
+                        log,
+                        descricao=f"Lote {numero_lote}",
+                        tentativas=MAX_TENTATIVAS_LOTE_POR_SESSAO,
+                    )
+                    log(f"Lote {numero_lote} salvo em: {caminho}")
+                    return caminho
+                except Exception as erro:
+                    ultimo_erro = erro
+                    log(
+                        f"Lote {numero_lote}: erro no ciclo "
+                        f"{ciclo}/{MAX_CICLOS_SESSAO_POR_LOTE}: "
+                        f"{type(erro).__name__}: {erro}"
+                    )
+                    if ciclo < MAX_CICLOS_SESSAO_POR_LOTE:
+                        abrir_sessao()
+            raise RuntimeError(
+                f"Lote {numero_lote}: falha após as tentativas de recuperação."
+            ) from ultimo_erro
+        finally:
+            fechar_sessao()
+
+
+def _finalizar_extracao(
+    *, base_preparada, coluna_codigo, modo_data, arquivos_bases,
+    codigos_falhos, pasta_execucao, log,
+):
+    caminho_unificado = None
+    if arquivos_bases:
+        nome_unificado = (
+            f"extracao_unificada_"
+            f"{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}.xlsx"
+        )
+        caminho_unificado = pasta_execucao / nome_unificado
+        log(f"Unificando {len(arquivos_bases)} base(s) exportada(s).")
+        unificar_bases(arquivos_bases, caminho_unificado, modo_data=modo_data)
+        log(f"Arquivo unificado salvo em: {caminho_unificado}")
+
+    arquivo_erros = None
+    if codigos_falhos:
+        reimportar = base_preparada[
+            base_preparada["__CODIGO_CONSULTA__"].isin(codigos_falhos)
+        ].copy()
+        reimportar.drop(columns=["__CODIGO_CONSULTA__"], inplace=True)
+        arquivo_erros = salvar_planilha_reimportacao(
+            reimportar,
+            pasta_execucao,
+            "erros_reimportar",
+            colunas_texto=(str(coluna_codigo),),
+        )
+        log(
+            f"{len(reimportar)} linha(s) ficaram pendentes. "
+            f"Planilha pronta para reimportação: {arquivo_erros}"
+        )
+
+    return {
+        "arquivo": caminho_unificado,
+        "arquivo_erros": arquivo_erros,
+        "total_erros": len(codigos_falhos),
+        "pasta": pasta_execucao,
+    }
+
+
 def unificar_bases(arquivos, caminho_saida, modo_data=False):
     """
     Os arquivos do Fraction possuem cabeçalho na linha 2.
@@ -355,6 +507,59 @@ def executar_extracao(
 
     arquivos_bases = []
     codigos_falhos: set[str] = set()
+
+    if FRACTION_SESSOES_SIMULTANEAS > 1:
+        lotes = [
+            codigos[inicio:inicio + LIMITE_POR_CONSULTA]
+            for inicio in range(0, len(codigos), LIMITE_POR_CONSULTA)
+        ]
+        quantidade_sessoes = min(FRACTION_SESSOES_SIMULTANEAS, len(lotes))
+        log(
+            f"Consultando {len(lotes)} lote(s) de performance em "
+            f"{quantidade_sessoes} sessão(ões) Fraction simultânea(s)."
+        )
+        lock_log = Lock()
+
+        def log_concorrente(mensagem):
+            with lock_log:
+                log(mensagem)
+
+        resultados_por_lote = {}
+        with ThreadPoolExecutor(max_workers=quantidade_sessoes) as executor:
+            futuros = {
+                executor.submit(
+                    _processar_lote_com_sessao,
+                    lote,
+                    numero_lote,
+                    pasta_bases,
+                    log_concorrente,
+                ): (numero_lote, lote)
+                for numero_lote, lote in enumerate(lotes, start=1)
+            }
+            for futuro in as_completed(futuros):
+                numero_lote, lote = futuros[futuro]
+                try:
+                    resultados_por_lote[numero_lote] = futuro.result()
+                except Exception as erro:
+                    codigos_falhos.update(lote)
+                    log_concorrente(
+                        f"Lote {numero_lote}: falha definitiva após as "
+                        f"recuperações: {type(erro).__name__}: {erro}"
+                    )
+
+        arquivos_bases = [
+            resultados_por_lote[numero]
+            for numero in sorted(resultados_por_lote)
+        ]
+        return _finalizar_extracao(
+            base_preparada=base_preparada,
+            coluna_codigo=coluna_codigo,
+            modo_data=modo_data,
+            arquivos_bases=arquivos_bases,
+            codigos_falhos=codigos_falhos,
+            pasta_execucao=pasta_execucao,
+            log=log,
+        )
 
     with sync_playwright() as playwright:
         browser = None
@@ -568,59 +773,12 @@ def executar_extracao(
         finally:
             fechar_sessao()
 
-    caminho_unificado = None
-
-    if arquivos_bases:
-        nome_unificado = (
-            f"extracao_unificada_"
-            f"{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}.xlsx"
-        )
-
-        caminho_unificado = pasta_execucao / nome_unificado
-
-        log(
-            f"Unificando {len(arquivos_bases)} base(s) exportada(s)."
-        )
-        unificar_bases(
-            arquivos_bases,
-            caminho_unificado,
-            modo_data=modo_data,
-        )
-        log(
-            f"Arquivo unificado salvo em: {caminho_unificado}"
-        )
-
-    arquivo_erros = None
-
-    if codigos_falhos:
-        reimportar = base_preparada[
-            base_preparada["__CODIGO_CONSULTA__"].isin(
-                codigos_falhos
-            )
-        ].copy()
-
-        reimportar.drop(
-            columns=["__CODIGO_CONSULTA__"],
-            inplace=True,
-        )
-
-        arquivo_erros = salvar_planilha_reimportacao(
-            reimportar,
-            pasta_execucao,
-            "erros_reimportar",
-            colunas_texto=(
-                str(coluna_codigo),
-            ),
-        )
-
-        log(
-            f"{len(reimportar)} linha(s) ficaram pendentes. "
-            f"Planilha pronta para reimportação: {arquivo_erros}"
-        )
-
-    return {
-        "arquivo": caminho_unificado,
-        "arquivo_erros": arquivo_erros,
-        "total_erros": len(codigos_falhos),
-        "pasta": pasta_execucao,
-}
+    return _finalizar_extracao(
+        base_preparada=base_preparada,
+        coluna_codigo=coluna_codigo,
+        modo_data=modo_data,
+        arquivos_bases=arquivos_bases,
+        codigos_falhos=codigos_falhos,
+        pasta_execucao=pasta_execucao,
+        log=log,
+    )

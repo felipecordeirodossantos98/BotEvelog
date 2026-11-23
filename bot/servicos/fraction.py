@@ -11,7 +11,8 @@ import traceback
 import unicodedata
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from threading import Event
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from threading import Event, Lock
 from typing import Callable, Iterable
 from urllib.parse import unquote_to_bytes
 
@@ -29,6 +30,7 @@ from utils.config import (
     ARQUIVO_UNIDADES_FRACTION,
     FRACTION_PASSWORD,
     FRACTION_PASSWORD_PERFORMANCE,
+    FRACTION_SESSOES_SIMULTANEAS,
     FRACTION_USER,
     FRACTION_USER_PERFORMANCE,
     HEADLESS,
@@ -183,158 +185,156 @@ def consultar_shipments_no_fraction(
             "URL_FRACTION, FRACTION_USER e FRACTION_PASSWORD precisam estar configurados."
         )
 
-    resultados: dict[str, dict[str, object]] = {}
-    with sync_playwright() as playwright:
-        browser = None
-        context = None
-        page = None
+    log_lock = Lock()
 
-        def fechar_sessao() -> None:
-            nonlocal browser, context, page
-            fechar_recurso_playwright_seguro(context, log)
-            fechar_recurso_playwright_seguro(browser, log)
+    def log_seguro(mensagem: str) -> None:
+        with log_lock:
+            log(mensagem)
+
+    def consultar_lote(ids: list[str], numero_sessao: int) -> dict[str, dict[str, object]]:
+        resultados_lote: dict[str, dict[str, object]] = {}
+        with sync_playwright() as playwright:
             browser = None
             context = None
             page = None
 
-        def abrir_sessao() -> None:
-            nonlocal browser, context, page
-            fechar_sessao()
-            ultimo_erro: Exception | None = None
-            for tentativa in range(1, MAX_TENTATIVAS_ABRIR_SESSAO_SHIPMENT + 1):
-                try:
-                    log(
-                        "Abrindo sessão do Fraction para consulta individual "
-                        f"({tentativa}/{MAX_TENTATIVAS_ABRIR_SESSAO_SHIPMENT})."
-                    )
-                    browser = playwright.chromium.launch(
-                        headless=HEADLESS,
-                        slow_mo=SLOW_MO_MS,
-                    )
-                    context = browser.new_context(accept_downloads=True)
-                    page = context.new_page()
-                    page.on(
-                        "pageerror",
-                        lambda erro: log(f"Erro JavaScript no Fraction: {erro}"),
-                    )
-                    login_fraction(page, FRACTION_USER, FRACTION_PASSWORD, log)
+            def fechar_sessao() -> None:
+                nonlocal browser, context, page
+                fechar_recurso_playwright_seguro(context, log_seguro)
+                fechar_recurso_playwright_seguro(browser, log_seguro)
+                browser = context = page = None
+
+            def abrir_sessao() -> None:
+                nonlocal browser, context, page
+                fechar_sessao()
+                ultimo_erro: Exception | None = None
+                for tentativa in range(1, MAX_TENTATIVAS_ABRIR_SESSAO_SHIPMENT + 1):
+                    try:
+                        log_seguro(
+                            f"Sessão {numero_sessao}: abrindo Fraction "
+                            f"({tentativa}/{MAX_TENTATIVAS_ABRIR_SESSAO_SHIPMENT})."
+                        )
+                        browser = playwright.chromium.launch(
+                            headless=HEADLESS,
+                            slow_mo=SLOW_MO_MS,
+                        )
+                        context = browser.new_context(accept_downloads=True)
+                        page = context.new_page()
+                        page.on(
+                            "pageerror",
+                            lambda erro: log_seguro(
+                                f"Sessão {numero_sessao}: erro JavaScript: {erro}"
+                            ),
+                        )
+                        login_fraction(page, FRACTION_USER, FRACTION_PASSWORD, log_seguro)
+                        return
+                    except CredenciaisFractionInvalidasError:
+                        fechar_sessao()
+                        raise
+                    except Exception as erro:
+                        ultimo_erro = erro
+                        log_seguro(
+                            f"Sessão {numero_sessao}: falha ao abrir Fraction: "
+                            f"{type(erro).__name__}: {erro}"
+                        )
+                        fechar_sessao()
+                raise RuntimeError(
+                    f"Sessão {numero_sessao}: não foi possível abrir Fraction."
+                ) from ultimo_erro
+
+            def recuperar_sessao() -> None:
+                if page is None:
+                    abrir_sessao()
                     return
+                recuperar_sessao_fraction(
+                    page,
+                    log_seguro,
+                    login_callback=lambda: login_fraction(
+                        page, FRACTION_USER, FRACTION_PASSWORD, log_seguro
+                    ),
+                )
+
+            try:
+                try:
+                    abrir_sessao()
                 except CredenciaisFractionInvalidasError:
-                    fechar_sessao()
                     raise
                 except Exception as erro:
-                    ultimo_erro = erro
-                    log(
-                        "Falha ao abrir a sessão do Fraction: "
+                    log_seguro(
+                        f"Sessão {numero_sessao}: consultas não iniciadas: "
                         f"{type(erro).__name__}: {erro}"
                     )
-                    fechar_sessao()
-                    if tentativa == MAX_TENTATIVAS_ABRIR_SESSAO_SHIPMENT:
-                        break
-            raise RuntimeError(
-                "Não foi possível abrir uma sessão do Fraction para as consultas "
-                f"individuais após {MAX_TENTATIVAS_ABRIR_SESSAO_SHIPMENT} tentativas."
-            ) from ultimo_erro
-
-        def recuperar_sessao() -> None:
-            if page is None:
-                abrir_sessao()
-                return
-            recuperar_sessao_fraction(
-                page,
-                log,
-                login_callback=lambda: login_fraction(
-                    page,
-                    FRACTION_USER,
-                    FRACTION_PASSWORD,
-                    log,
-                ),
-            )
-
-        try:
-            try:
-                abrir_sessao()
-            except CredenciaisFractionInvalidasError:
-                raise
-            except Exception as erro:
-                log(
-                    "Consultas individuais não iniciadas: "
-                    f"{type(erro).__name__}: {erro}"
-                )
-                return {
-                    shipment_id: {
-                        "CTE": "",
-                        "Volumes Sistema": None,
-                        "Situação consulta": "Fraction indisponível",
-                    }
-                    for shipment_id in shipment_ids_unicos
-                }
-
-            for indice, shipment_id in enumerate(shipment_ids_unicos, start=1):
-                log(
-                    f"Consultando ShipmentId {shipment_id} "
-                    f"({indice}/{len(shipment_ids_unicos)})."
-                )
-
-                def consultar():
-                    return _consultar_shipment_id_fraction(page, shipment_id, log)
-
-                try:
-                    resultado = executar_com_retentativas_fraction(
-                        consultar,
-                        recuperar_sessao,
-                        log,
-                        descricao=f"ShipmentId {shipment_id}",
-                        tentativas=MAX_TENTATIVAS_CONSULTA_SHIPMENT,
-                    )
-                except CredenciaisFractionInvalidasError:
-                    raise
-                except Exception as erro:
-                    log(
-                        f"ShipmentId {shipment_id}: {type(erro).__name__}: {erro}. "
-                        "Retentativas com refresh "
-                        "esgotadas ou consulta interrompida. Abrindo Chromium novo "
-                        "para uma tentativa final."
-                    )
-                    try:
-                        abrir_sessao()
-                        resultado = consultar()
-                    except CredenciaisFractionInvalidasError:
-                        raise
-                    except Exception as erro_final:
-                        log(
-                            f"ShipmentId {shipment_id}: falha definitiva: "
-                            f"{type(erro_final).__name__}: {erro_final}"
-                        )
-                        resultados[shipment_id] = {
+                    return {
+                        shipment_id: {
                             "CTE": "",
                             "Volumes Sistema": None,
-                            "Situação consulta": "Falha na consulta Fraction",
+                            "Situação consulta": "Fraction indisponível",
                         }
-                        if indice < len(shipment_ids_unicos):
-                            try:
-                                abrir_sessao()
-                            except CredenciaisFractionInvalidasError:
-                                raise
-                            except Exception as erro_sessao:
-                                log(
-                                    "Sessão do Fraction indisponível; consultas restantes "
-                                    f"foram interrompidas: {type(erro_sessao).__name__}: "
-                                    f"{erro_sessao}"
-                                )
-                                for shipment_id_pendente in shipment_ids_unicos[indice:]:
-                                    resultados[shipment_id_pendente] = {
-                                        "CTE": "",
-                                        "Volumes Sistema": None,
-                                        "Situação consulta": "Consulta interrompida: Fraction indisponível",
-                                    }
-                                break
-                        continue
+                        for shipment_id in ids
+                    }
 
-                resultados[shipment_id] = resultado
-        finally:
-            fechar_sessao()
+                for indice, shipment_id in enumerate(ids, start=1):
+                    log_seguro(
+                        f"Sessão {numero_sessao}: ShipmentId {shipment_id} "
+                        f"({indice}/{len(ids)})."
+                    )
 
+                    def consultar():
+                        return _consultar_shipment_id_fraction(
+                            page, shipment_id, log_seguro
+                        )
+
+                    try:
+                        resultado = executar_com_retentativas_fraction(
+                            consultar,
+                            recuperar_sessao,
+                            log_seguro,
+                            descricao=f"ShipmentId {shipment_id}",
+                            tentativas=MAX_TENTATIVAS_CONSULTA_SHIPMENT,
+                        )
+                    except CredenciaisFractionInvalidasError:
+                        raise
+                    except Exception as erro:
+                        log_seguro(
+                            f"ShipmentId {shipment_id}: {type(erro).__name__}: "
+                            f"{erro}. Reiniciando sessão para nova tentativa."
+                        )
+                        try:
+                            abrir_sessao()
+                            resultado = consultar()
+                        except CredenciaisFractionInvalidasError:
+                            raise
+                        except Exception as erro_final:
+                            log_seguro(
+                                f"ShipmentId {shipment_id}: falha definitiva: "
+                                f"{type(erro_final).__name__}: {erro_final}"
+                            )
+                            resultados_lote[shipment_id] = {
+                                "CTE": "",
+                                "Volumes Sistema": None,
+                                "Situação consulta": "Falha na consulta Fraction",
+                            }
+                            continue
+                    resultados_lote[shipment_id] = resultado
+            finally:
+                fechar_sessao()
+        return resultados_lote
+
+    quantidade_sessoes = min(FRACTION_SESSOES_SIMULTANEAS, len(shipment_ids_unicos))
+    lotes = [shipment_ids_unicos[indice::quantidade_sessoes]
+             for indice in range(quantidade_sessoes)]
+    log_seguro(
+        f"Consultando {len(shipment_ids_unicos)} ShipmentId(s) em "
+        f"{quantidade_sessoes} sessão(ões) Fraction simultânea(s)."
+    )
+    resultados: dict[str, dict[str, object]] = {}
+    with ThreadPoolExecutor(max_workers=quantidade_sessoes) as executor:
+        futuros = {
+            executor.submit(consultar_lote, lote, indice + 1): indice
+            for indice, lote in enumerate(lotes)
+        }
+        for futuro in as_completed(futuros):
+            resultados.update(futuro.result())
     return resultados
 
 
@@ -2241,8 +2241,11 @@ def consultar_ctes_por_etiquetas_fraction(
             "URL_FRACTION, FRACTION_USER e FRACTION_PASSWORD precisam estar configurados."
         )
 
+    lock_log = Lock()
+
     def registrar(mensagem: str) -> None:
-        _log(log, mensagem)
+        with lock_log:
+            _log(log, mensagem)
 
     def abrir_envio_remessa(page) -> None:
         registrar(
@@ -2405,90 +2408,110 @@ def consultar_ctes_por_etiquetas_fraction(
             )
         return encontrados
 
-    resultado: dict[str, str] = {}
-    with sync_playwright() as playwright:
-        browser = None
-        contexto = None
-        page = None
+    lotes = [
+        etiquetas_unicas[inicio : inicio + tamanho_lote]
+        for inicio in range(0, len(etiquetas_unicas), tamanho_lote)
+    ]
+    quantidade_sessoes = min(FRACTION_SESSOES_SIMULTANEAS, len(lotes))
+    tipo_consulta = "ShipmentId(s)" if por_shipment_id else "etiqueta(s)"
+    registrar(
+        f"Consultando {len(lotes)} lote(s) de {tipo_consulta} em "
+        f"{quantidade_sessoes} sessão(ões) Fraction simultânea(s)."
+    )
 
-        def fechar_sessao() -> None:
-            nonlocal browser, contexto, page
-            if contexto is not None:
-                try:
-                    contexto.close()
-                except Exception as erro:
-                    registrar(f"Aviso ao fechar o Fraction: {type(erro).__name__}: {erro}")
-            if browser is not None:
-                try:
-                    browser.close()
-                except Exception as erro:
-                    registrar(f"Aviso ao fechar Chromium: {type(erro).__name__}: {erro}")
-            browser = contexto = page = None
+    def processar_lote_em_sessao(numero_lote: int, lote: list[str]) -> dict[str, str]:
+        with sync_playwright() as playwright:
+            browser = None
+            contexto = None
+            page = None
 
-        def abrir_sessao() -> None:
-            nonlocal browser, contexto, page
-            fechar_sessao()
-            browser = playwright.chromium.launch(headless=HEADLESS, slow_mo=SLOW_MO_MS)
-            contexto = browser.new_context()
-            page = contexto.new_page()
-            page.on("pageerror", lambda erro: registrar(f"Erro JavaScript no Fraction: {erro}"))
-            registrar("Abrindo sessão padrão do Fraction para consultar as etiquetas.")
-            login_fraction(page, FRACTION_USER, FRACTION_PASSWORD, registrar)
+            def fechar_sessao() -> None:
+                nonlocal browser, contexto, page
+                if contexto is not None:
+                    try:
+                        contexto.close()
+                    except Exception as erro:
+                        registrar(
+                            f"Lote {numero_lote}: erro ao fechar contexto: "
+                            f"{type(erro).__name__}: {erro}"
+                        )
+                if browser is not None:
+                    try:
+                        browser.close()
+                    except Exception as erro:
+                        registrar(
+                            f"Lote {numero_lote}: erro ao fechar Chromium: "
+                            f"{type(erro).__name__}: {erro}"
+                        )
+                browser = contexto = page = None
 
-        def recuperar_sessao() -> None:
-            recuperar_sessao_fraction(
-                page,
-                registrar,
-                login_callback=lambda: login_fraction(
-                    page, FRACTION_USER, FRACTION_PASSWORD, registrar
-                ),
-            )
-
-        try:
-            ultimo_erro = None
-            for tentativa in range(1, 4):
-                try:
-                    registrar(f"Abrindo o Fraction (tentativa {tentativa}/3).")
-                    abrir_sessao()
-                    ultimo_erro = None
-                    break
-                except Exception as erro:
-                    ultimo_erro = erro
-                    registrar(
-                        f"Falha ao abrir o Fraction ({tentativa}/3): "
-                        f"{type(erro).__name__}: {erro}"
-                    )
-                    if tentativa < 3:
-                        time.sleep(min(tentativa * 2, 5))
-            if ultimo_erro is not None:
-                raise RuntimeError(
-                    f"Não foi possível abrir o Fraction: {ultimo_erro}"
-                ) from ultimo_erro
-
-            lotes = [
-                etiquetas_unicas[inicio : inicio + tamanho_lote]
-                for inicio in range(0, len(etiquetas_unicas), tamanho_lote)
-            ]
-            for numero_lote, lote in enumerate(lotes, start=1):
-                tipo_consulta = "ShipmentId(s)" if por_shipment_id else "etiqueta(s)"
-                registrar(
-                    f"Consultando lote {numero_lote}/{len(lotes)} com "
-                    f"{len(lote)} {tipo_consulta}."
+            def abrir_sessao() -> None:
+                nonlocal browser, contexto, page
+                fechar_sessao()
+                browser = playwright.chromium.launch(
+                    headless=HEADLESS,
+                    slow_mo=SLOW_MO_MS,
                 )
-                parte = executar_com_retentativas_fraction(
-                    lambda lote=lote, numero_lote=numero_lote: consultar_lote(
-                        page, lote, numero_lote
+                contexto = browser.new_context()
+                page = contexto.new_page()
+                page.on(
+                    "pageerror",
+                    lambda erro: registrar(
+                        f"Lote {numero_lote}: erro JavaScript no Fraction: {erro}"
                     ),
-                    recuperar_sessao,
+                )
+                registrar(f"Lote {numero_lote}: abrindo sessão do Fraction.")
+                login_fraction(page, FRACTION_USER, FRACTION_PASSWORD, registrar)
+
+            def recuperar_sessao() -> None:
+                recuperar_sessao_fraction(
+                    page,
                     registrar,
-                    descricao=(
-                        f"Consulta de {tipo_consulta}, lote {numero_lote}"
+                    login_callback=lambda: login_fraction(
+                        page, FRACTION_USER, FRACTION_PASSWORD, registrar
                     ),
-                    tentativas=5,
                 )
-                resultado.update(parte)
-        finally:
-            fechar_sessao()
+
+            try:
+                ultimo_erro = None
+                for tentativa in range(1, 4):
+                    try:
+                        if page is None:
+                            registrar(
+                                f"Lote {numero_lote}: iniciando sessão "
+                                f"({tentativa}/3)."
+                            )
+                            abrir_sessao()
+                        return executar_com_retentativas_fraction(
+                            lambda: consultar_lote(page, lote, numero_lote),
+                            recuperar_sessao,
+                            registrar,
+                            descricao=f"Consulta do lote {numero_lote}",
+                            tentativas=5,
+                        )
+                    except Exception as erro:
+                        ultimo_erro = erro
+                        registrar(
+                            f"Lote {numero_lote}: falha na tentativa "
+                            f"{tentativa}/3: {type(erro).__name__}: {erro}"
+                        )
+                        if tentativa < 3:
+                            abrir_sessao()
+                raise RuntimeError(
+                    f"Lote {numero_lote}: falhou após 3 tentativas de sessão."
+                ) from ultimo_erro
+            finally:
+                fechar_sessao()
+
+    resultado: dict[str, str] = {}
+    with ThreadPoolExecutor(max_workers=quantidade_sessoes) as executor:
+        futuros = {
+            executor.submit(processar_lote_em_sessao, numero, lote): numero
+            for numero, lote in enumerate(lotes, start=1)
+        }
+        for futuro in as_completed(futuros):
+            parte = futuro.result()
+            resultado.update(parte)
 
     return resultado
 

@@ -13,6 +13,7 @@ from automacoes.mega_cartela_lsm import (
 from utils.interface import (
     LARGURA_BOTAO,
     LARGURA_UPLOAD,
+    criar_painel_execucao,
 )
 from utils.logs import criar_logger_execucao
 
@@ -158,9 +159,15 @@ def renderizar_mega_cartela_lsm() -> None:
             if "Warning: O Fraction informou 'Login ou senha inválidos.'" in mensagem:
                 st.session_state[CHAVE_AVISO_CREDENCIAIS] = True
 
+        _, log_visual = criar_painel_execucao("logs_mega_cartela_lsm")
+
+        def registrar_log(mensagem: str) -> None:
+            log_visual(mensagem)
+            registrar_evento_log(mensagem)
+
         log, _ = criar_logger_execucao(
             "mega_cartela_lsm",
-            registrar_evento_log,
+            registrar_log,
             rotulo="atualizacao",
         )
 

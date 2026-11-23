@@ -4,6 +4,7 @@ from automacoes.baixar_relatorios_performance import executar_extracao
 from utils.interface import (
     LARGURA_BOTAO,
     avisar_variaveis_faltantes,
+    criar_painel_execucao,
 )
 from utils.logs import criar_logger_execucao
 
@@ -29,9 +30,13 @@ def renderizar_baixar_relatorios_performance(
     if not iniciar:
         return
 
-    feedback = st.empty()
-
-    log, _ = criar_logger_execucao("baixar_relatorios_performance")
+    feedback, log_visual = criar_painel_execucao(
+        "logs_baixar_relatorios_performance"
+    )
+    log, _ = criar_logger_execucao(
+        "baixar_relatorios_performance",
+        log_visual,
+    )
 
     try:
         log("Iniciando extração do relatório de performance.")

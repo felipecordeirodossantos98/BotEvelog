@@ -11,6 +11,9 @@ from elementos_visuais.visual_baixar_relatorios_performance import (
 from elementos_visuais.visual_baixar_relatorios_analitico import (
     renderizar_baixar_relatorios_analitico,
 )
+from elementos_visuais.visual_consultar_tomador import (
+    renderizar_consultar_tomador,
+)
 from elementos_visuais.visual_buscar_tdes import (
     renderizar_buscar_tdes,
 )
@@ -34,7 +37,11 @@ from elementos_visuais.visual_gerar_romaneios import (
 )
 
 from utils.arquivos import identificar_fluxo_automacao_sac
-from utils.interface import LARGURA_UPLOAD, error, warning
+from utils.interface import (
+    LARGURA_UPLOAD,
+    error,
+    warning,
+)
 
 import streamlit.components.v1 as components
 
@@ -162,9 +169,14 @@ def renderizar_menu_automacoes_operacao() -> None:
 
 
 def renderizar_menu_automacoes_financeiro() -> None:
-    tab_analitico = st.tabs(["Relatório Analítico"])[0]
+    tab_analitico, tab_tomador = st.tabs(
+        ["Relatório Analítico", "Consultar Tomador"]
+    )
     with tab_analitico:
         renderizar_baixar_relatorios_analitico()
+
+    with tab_tomador:
+        renderizar_consultar_tomador()
 
 
 def main() -> None:

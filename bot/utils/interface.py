@@ -4,10 +4,7 @@ from collections.abc import Callable
 
 import streamlit as st
 
-from .config import (
-    variaveis_faltantes,
-    variaveis_opcionais_faltantes,
-)
+from .config import variaveis_faltantes, variaveis_opcionais_faltantes
 
 
 LARGURA_BOTAO = 240
@@ -93,6 +90,7 @@ def criar_painel_execucao(
     limpar: bool = True,
     max_linhas: int | None = MAX_LINHAS_LOG,
     expandido: bool = False,
+    titulo: str = "Log detalhado",
 ) -> tuple[object, Callable[[str], None]]:
     if limpar or chave_logs not in st.session_state:
         st.session_state[chave_logs] = []
@@ -100,8 +98,9 @@ def criar_painel_execucao(
     feedback = st.empty()
 
     with st.expander(
-        "Log da execução",
+        titulo,
         expanded=expandido,
+        key=f"painel_execucao_{chave_logs}",
         width="stretch",
     ):
         area_log = st.empty()

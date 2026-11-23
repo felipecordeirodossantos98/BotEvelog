@@ -11,6 +11,7 @@ from utils.interface import (
     LARGURA_BOTAO,
     LARGURA_COMPONENTE,
     avisar_variaveis_faltantes,
+    criar_painel_execucao,
     error,
     info,
     success,
@@ -370,8 +371,12 @@ def renderizar_baixar_relatorios_analitico() -> None:
 
     if acao_em_execucao == ACAO_EXTRACAO:
         with area_extracao:
+            _, log_visual = criar_painel_execucao(
+                "logs_baixar_relatorios_analitico"
+            )
             log, _ = criar_logger_execucao(
                 "baixar_relatorios_analitico",
+                log_visual,
                 rotulo="extracao",
             )
 
@@ -472,8 +477,12 @@ def renderizar_baixar_relatorios_analitico() -> None:
         ]
 
         with area_unificacao:
+            _, log_visual = criar_painel_execucao(
+                "logs_baixar_relatorios_analitico"
+            )
             log, _ = criar_logger_execucao(
                 "baixar_relatorios_analitico",
+                log_visual,
                 rotulo="unificacao",
             )
 

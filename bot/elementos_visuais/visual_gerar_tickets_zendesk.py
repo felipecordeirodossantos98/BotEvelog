@@ -1,5 +1,6 @@
 import queue
 import threading
+from pathlib import Path
 
 import streamlit as st
 
@@ -43,15 +44,15 @@ def worker(
     df,
     estado,
     token_queue,
+    log_execucao,
 ) -> None:
     def registrar_evento_log(mensagem: str) -> None:
         if "Login ou senha inválidos." in mensagem:
             estado["credenciais_recusadas"] = True
 
-    log, _ = criar_logger_execucao(
-        "gerar_tickets_zendesk",
-        registrar_evento_log,
-    )
+    def log(mensagem: str) -> None:
+        registrar_evento_log(mensagem)
+        log_execucao(mensagem)
 
     def token():
         estado["fase"] = "AGUARDANDO_MFA"
@@ -178,6 +179,24 @@ def painel_gerar_tickets_zendesk() -> None:
             f"Resultado salvo em: {estado['caminho']}"
         )
 
+    caminho_log = estado.get("caminho_log")
+    if caminho_log:
+        with st.expander(
+            "Log detalhado",
+            expanded=False,
+            key="visual_zendesk_log_detalhado",
+            width="stretch",
+        ):
+            st.caption(f"Arquivo: {caminho_log}")
+            try:
+                linhas = Path(caminho_log).read_text(
+                    encoding="utf-8",
+                    errors="replace",
+                ).splitlines()
+                st.code("\n".join(linhas[-150:]), language=None, wrap_lines=True)
+            except OSError as erro_log:
+                st.caption(f"Não foi possível ler o log: {erro_log}")
+
 def renderizar_gerar_tickets_zendesk(
     arquivo,
 ) -> None:
@@ -240,6 +259,11 @@ def renderizar_gerar_tickets_zendesk(
         }
 
         token_queue = queue.Queue()
+        log_execucao, caminho_log = criar_logger_execucao(
+            "gerar_tickets_zendesk",
+        )
+        estado["caminho_log"] = str(caminho_log)
+        log_execucao("Execução iniciada pela interface.")
 
         thread = threading.Thread(
             target=worker,
@@ -249,6 +273,7 @@ def renderizar_gerar_tickets_zendesk(
                 ].copy(),
                 estado,
                 token_queue,
+                log_execucao,
             ),
             daemon=True,
         )
