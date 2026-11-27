@@ -26,7 +26,6 @@ from playwright.sync_api import (
 )
 
 from utils.config import (
-    ARQUIVO_ROTAS_ROMANEIOS,
     ARQUIVO_UNIDADES_FRACTION,
     FRACTION_PASSWORD,
     FRACTION_PASSWORD_PERFORMANCE,
@@ -1791,292 +1790,6 @@ def _normalizar_uf(valor: object) -> str:
     return nomes.get(uf, uf)
 
 
-def carregar_regras_triagem_rotas(
-    caminho: Path = ARQUIVO_ROTAS_ROMANEIOS,
-) -> list[dict[str, object]]:
-    """Carrega a configuração hierárquica: triagem, localidades e unidade."""
-    if not caminho.exists():
-        raise FileNotFoundError(f"Base de rotas não encontrada: '{caminho}'.")
-    with caminho.open("r", encoding="utf-8-sig") as arquivo:
-        dados = json.load(arquivo)
-    if not isinstance(dados, dict):
-        raise ValueError("A base de rotas precisa ser um objeto JSON.")
-    regras = dados.get("triagens")
-    if not isinstance(regras, list):
-        raise ValueError("A base de rotas precisa conter a lista 'triagens'.")
-
-    resultado: list[dict[str, object]] = []
-    for indice, regra in enumerate(regras, start=1):
-        if not isinstance(regra, dict):
-            raise ValueError(f"A triagem #{indice} precisa ser um objeto JSON.")
-        triagem = " ".join(str(regra.get("triagem") or "").split())
-        unidade = " ".join(str(regra.get("unidade") or "").split())
-        if not triagem or not unidade:
-            raise ValueError(
-                f"A triagem #{indice} precisa conter 'triagem' e 'unidade'."
-            )
-
-        localidades: dict[str, list[str]] = {}
-        marcadores_triagem = {
-            _normalizar_rota(parte)
-            for parte in triagem.split(",")
-            if _normalizar_rota(parte)
-        }
-        for campo in ("ufs", "cidades", "destinos"):
-            valores = regra.get(campo, [])
-            if not isinstance(valores, list):
-                raise ValueError(
-                    f"O campo '{campo}' da triagem '{triagem}' precisa ser uma lista."
-                )
-            normalizados = []
-            for valor in valores:
-                normalizado = (
-                    _normalizar_uf(valor)
-                    if campo == "ufs"
-                    else _normalizar_rota(valor)
-                )
-                if (
-                    campo != "ufs"
-                    and normalizado in marcadores_triagem
-                ):
-                    # In grouped-pallet rules, triage codes are visual section
-                    # markers (A, B, P05, ...), not locality names.
-                    continue
-                if normalizado and normalizado not in normalizados:
-                    normalizados.append(normalizado)
-            localidades[campo] = normalizados
-
-        if not any(localidades.values()):
-            raise ValueError(
-                f"A triagem '{triagem}' precisa ter ao menos uma UF, cidade ou destino."
-            )
-        resultado.append(
-            {
-                "triagem": triagem,
-                "unidade": unidade,
-                **localidades,
-            }
-        )
-    return resultado
-
-
-def resolver_rota_por_localidade(
-    regras: list[dict[str, object]],
-    *,
-    uf: object = "",
-    cidade: object = "",
-    destino: object = "",
-    triagem: object = "",
-) -> tuple[str, str]:
-    """Resolve destino com prioridade para destino, cidade e depois UF.
-
-    Quando informada, a triagem pode ser o grupo completo ou um de seus códigos.
-    Códigos separados por vírgula dentro da regra representam um único palete.
-    Sem triagem, só retorna a triagem quando um grupo configurado é único.
-    """
-    uf_normalizada = _normalizar_uf(uf)
-    cidade_normalizada = _normalizar_rota(cidade)
-    destino_normalizado = _normalizar_rota(destino)
-    triagem_normalizada = _normalizar_rota(triagem)
-    triagem_informada = " ".join(str(triagem or "").split())
-    triagens_compativeis: dict[str, str] = {}
-
-    def codigos_da_triagem(regra: dict[str, object]) -> tuple[str, set[str]]:
-        nome = " ".join(str(regra.get("triagem") or "").split())
-        componentes = {
-            _normalizar_rota(parte)
-            for parte in nome.split(",")
-            if _normalizar_rota(parte)
-        }
-        return nome, componentes
-
-    candidatas: list[tuple[int, str, str]] = []
-
-    for regra in regras:
-        nome_triagem, componentes_triagem = codigos_da_triagem(regra)
-        unidade = str(regra.get("unidade") or "").strip()
-        if triagem_normalizada:
-            if (
-                _normalizar_rota(nome_triagem) != triagem_normalizada
-                and triagem_normalizada not in componentes_triagem
-            ):
-                continue
-            triagens_compativeis.setdefault(_normalizar_rota(nome_triagem), nome_triagem)
-        prioridades = []
-        if destino_normalizado in regra.get("destinos", []):
-            prioridades.append(3)
-        if cidade_normalizada in regra.get("cidades", []):
-            prioridades.append(2)
-        if uf_normalizada in regra.get("ufs", []):
-            prioridades.append(1)
-        if prioridades:
-            candidatas.append((max(prioridades), unidade, nome_triagem))
-
-    triagem_canonica = (
-        next(iter(triagens_compativeis.values()))
-        if len(triagens_compativeis) == 1
-        else triagem_informada
-    )
-    if not candidatas:
-        return "Sem rota", triagem_canonica
-    maior_prioridade = max(candidata[0] for candidata in candidatas)
-    resultados = {
-        (_normalizar_rota(unidade), _normalizar_rota(nome_triagem)):
-        (unidade, nome_triagem)
-        for prioridade, unidade, nome_triagem in candidatas
-        if prioridade == maior_prioridade
-    }
-    unidades = {_normalizar_rota(unidade) for unidade, _ in resultados.values()}
-    triagens_unicas: dict[str, str] = {}
-    for _, nome_triagem in resultados.values():
-        triagens_unicas.setdefault(_normalizar_rota(nome_triagem), nome_triagem)
-    if len(unidades) != 1:
-        return "Rota ambígua", triagem_canonica
-    unidade = next(iter(resultados.values()))[0]
-    if len(triagens_unicas) != 1:
-        return unidade, ""
-    return unidade, next(iter(triagens_unicas.values()))
-
-
-def listar_triagens_por_localidade(
-    regras: list[dict[str, object]],
-    *,
-    uf: object = "",
-    cidade: object = "",
-    destino: object = "",
-    triagem: object = "",
-) -> list[str]:
-    """Lista as triagens compatíveis na prioridade mais alta da localidade."""
-    uf_normalizada = _normalizar_uf(uf)
-    cidade_normalizada = _normalizar_rota(cidade)
-    destino_normalizado = _normalizar_rota(destino)
-    triagem_normalizada = _normalizar_rota(triagem)
-    candidatas: list[tuple[int, str]] = []
-
-    for regra in regras:
-        nome_triagem = " ".join(str(regra.get("triagem") or "").split())
-        componentes_triagem = {
-            _normalizar_rota(parte)
-            for parte in nome_triagem.split(",")
-            if _normalizar_rota(parte)
-        }
-        if triagem_normalizada and (
-            _normalizar_rota(nome_triagem) != triagem_normalizada
-            and triagem_normalizada not in componentes_triagem
-        ):
-            continue
-
-        prioridades = []
-        if destino_normalizado in regra.get("destinos", []):
-            prioridades.append(3)
-        if cidade_normalizada in regra.get("cidades", []):
-            prioridades.append(2)
-        if uf_normalizada in regra.get("ufs", []):
-            prioridades.append(1)
-        if prioridades:
-            candidatas.append((max(prioridades), nome_triagem))
-
-    if not candidatas:
-        return []
-    maior_prioridade = max(prioridade for prioridade, _ in candidatas)
-    triagens: dict[str, str] = {}
-    for prioridade, nome_triagem in candidatas:
-        if prioridade == maior_prioridade and nome_triagem:
-            triagens.setdefault(_normalizar_rota(nome_triagem), nome_triagem)
-    return list(triagens.values())
-
-
-def carregar_regras_rotas_com_destino_e_triagem(
-    caminho: Path = ARQUIVO_ROTAS_ROMANEIOS,
-) -> tuple[
-    dict[str, str],
-    dict[str, str],
-    dict[str, str],
-    dict[str, str],
-    dict[str, str],
-    dict[str, str],
-]:
-    """Projeção de compatibilidade para consumidores antigos das regras."""
-    regras = carregar_regras_triagem_rotas(caminho)
-    localidades: dict[str, dict[str, tuple[str, list[str]]]] = {
-        "ufs": {},
-        "cidades": {},
-        "destinos": {},
-    }
-    for regra in regras:
-        unidade = str(regra["unidade"])
-        triagem = str(regra["triagem"])
-        for campo, chave in (
-            ("ufs", "uf"),
-            ("cidades", "cidade"),
-            ("destinos", "destino"),
-        ):
-            for valor in regra[campo]:
-                existente = localidades[campo].get(valor)
-                if (
-                    existente
-                    and _normalizar_rota(existente[0]) != _normalizar_rota(unidade)
-                ):
-                    raise ValueError(
-                        f"A localidade '{valor}' está associada a mais de uma unidade; "
-                        "use o carregador hierárquico de triagens."
-                    )
-                unidade_existente, triagens = existente or (unidade, [])
-                if triagem not in triagens:
-                    triagens.append(triagem)
-                localidades[campo][valor] = (unidade_existente, triagens)
-
-    def projetar(campo: str) -> tuple[dict[str, str], dict[str, str]]:
-        rotas = {chave: valor[0] for chave, valor in localidades[campo].items()}
-        triagens = {
-            chave: ", ".join(valor[1])
-            for chave, valor in localidades[campo].items()
-        }
-        return rotas, triagens
-
-    rotas_por_uf, triagens_por_uf = projetar("ufs")
-    rotas_por_cidade, triagens_por_cidade = projetar("cidades")
-    rotas_por_destino, triagens_por_destino = projetar("destinos")
-    return (
-        rotas_por_uf,
-        rotas_por_cidade,
-        rotas_por_destino,
-        triagens_por_uf,
-        triagens_por_cidade,
-        triagens_por_destino,
-    )
-
-
-def carregar_regras_rotas_localidade_com_triagem(
-    caminho: Path = ARQUIVO_ROTAS_ROMANEIOS,
-) -> tuple[dict[str, str], dict[str, str], dict[str, str], dict[str, str]]:
-    """Mantém a interface antiga para regras de UF e cidade."""
-    (
-        rotas_por_uf,
-        rotas_por_cidade,
-        _,
-        triagens_por_uf,
-        triagens_por_cidade,
-        _,
-    ) = carregar_regras_rotas_com_destino_e_triagem(caminho)
-    return (
-        rotas_por_uf,
-        rotas_por_cidade,
-        triagens_por_uf,
-        triagens_por_cidade,
-    )
-
-
-def carregar_regras_rotas_localidade(
-    caminho: Path = ARQUIVO_ROTAS_ROMANEIOS,
-) -> tuple[dict[str, str], dict[str, str]]:
-    """Carrega as unidades atendentes por UF e por cidade normalizada."""
-    rotas_por_uf, rotas_por_cidade, _, _ = (
-        carregar_regras_rotas_localidade_com_triagem(caminho)
-    )
-    return rotas_por_uf, rotas_por_cidade
-
-
 def carregar_destinos_fraction(
     caminho: Path = ARQUIVO_UNIDADES_FRACTION,
 ) -> list[dict[str, str]]:
@@ -2710,7 +2423,6 @@ def _salvar_conteudo_pdf_romaneio(
     palete: str | None = None,
     rua: str | None = None,
     triagem: str | None = None,
-    destino_exibicao: str | None = None,
     pasta_destino: str | Path | None = None,
     log=None,
 ) -> Path:
@@ -2728,95 +2440,8 @@ def _salvar_conteudo_pdf_romaneio(
         pasta_destino=pasta_destino,
     )
     caminho.write_bytes(conteudo)
-    try:
-        identificacao = _aplicar_identificacao_romaneio_pdf(
-            caminho,
-            rua=rua,
-            triagem=triagem,
-            destino_exibicao=destino_exibicao or unidade,
-        )
-    except Exception:
-        caminho.unlink(missing_ok=True)
-        raise
     _log(log, f"Romaneio salvo em {caminho} ({len(conteudo)} bytes).")
-    _log(log, f"Identificação aplicada ao PDF: {identificacao}.")
     return caminho
-
-
-def _aplicar_identificacao_romaneio_pdf(
-    caminho: Path,
-    *,
-    rua: str | None,
-    triagem: str | None,
-    destino_exibicao: str,
-) -> str:
-    """Sobrepõe Rua / triagem / código interno no cabeçalho de cada página."""
-    from io import BytesIO
-
-    from pypdf import PdfReader, PdfWriter
-    from reportlab.lib.colors import white
-    from reportlab.pdfbase.pdfmetrics import stringWidth
-    from reportlab.pdfgen import canvas
-
-    conteudo = caminho.read_bytes()
-    leitor = PdfReader(BytesIO(conteudo), strict=True)
-    if not leitor.pages:
-        raise ValueError(f"O PDF '{caminho.name}' não contém páginas.")
-
-    codigo_interno = ""
-    for pagina in leitor.pages:
-        texto = pagina.extract_text() or ""
-        encontrado = re.search(r"(?<![A-Z0-9])[A-Z]{1,3}-\d{2,3}(?!\d)", texto)
-        if encontrado:
-            codigo_interno = encontrado.group(0)
-            break
-
-    destino = codigo_interno or destino_exibicao.strip()
-    partes = [parte.strip() for parte in (rua, triagem, destino) if parte and parte.strip()]
-    if not partes:
-        raise ValueError("Não há Rua, triagem ou unidade para identificar o PDF.")
-    identificacao = " / ".join(partes)
-    identificacao = unicodedata.normalize("NFKD", identificacao)
-    identificacao = "".join(
-        caractere for caractere in identificacao
-        if not unicodedata.combining(caractere)
-    )
-
-    escritor = PdfWriter()
-    for pagina in leitor.pages:
-        largura = float(pagina.mediabox.width)
-        altura = float(pagina.mediabox.height)
-        camada_bytes = BytesIO()
-        camada = canvas.Canvas(camada_bytes, pagesize=(largura, altura))
-        largura_faixa = min(185.0, largura - 32.0)
-        esquerda = (largura - largura_faixa) / 2
-        base = max(0.0, altura - 61.0)
-        camada.setFillColor(white)
-        camada.rect(esquerda, base, largura_faixa, 25.0, fill=1, stroke=0)
-
-        tamanho_fonte = 14.0
-        while (
-            tamanho_fonte > 6.0
-            and stringWidth(identificacao, "Helvetica-Bold", tamanho_fonte)
-            > largura_faixa - 12.0
-        ):
-            tamanho_fonte -= 0.25
-        camada.setFillColorRGB(0, 0, 0)
-        camada.setFont("Helvetica-Bold", tamanho_fonte)
-        camada.drawCentredString(
-            largura / 2,
-            base + 3.0,
-            identificacao,
-        )
-        camada.save()
-        camada_bytes.seek(0)
-        pagina.merge_page(PdfReader(camada_bytes, strict=True).pages[0])
-        escritor.add_page(pagina)
-
-    saida = BytesIO()
-    escritor.write(saida)
-    caminho.write_bytes(saida.getvalue())
-    return identificacao
 
 
 def preparar_lote_impressao_romaneios(
@@ -3003,7 +2628,6 @@ def _salvar_download_romaneio(
     palete: str | None = None,
     rua: str | None = None,
     triagem: str | None = None,
-    destino_exibicao: str | None = None,
     pasta_destino: str | Path | None = None,
     log=None,
 ) -> Path:
@@ -3025,20 +2649,13 @@ def _salvar_download_romaneio(
                 f"não é um PDF. Nome informado pelo navegador: "
                 f"{download.suggested_filename!r}."
             )
-        identificacao = _aplicar_identificacao_romaneio_pdf(
-            caminho,
-            rua=rua,
-            triagem=triagem,
-            destino_exibicao=destino_exibicao or unidade,
-        )
     except Exception:
         caminho.unlink(missing_ok=True)
         raise
 
     _log(
         log,
-        f"Download do romaneio ({download.suggested_filename}) salvo em {caminho}; "
-        f"identificação aplicada: {identificacao}.",
+        f"Download do romaneio ({download.suggested_filename}) salvo em {caminho}.",
     )
     return caminho
 
@@ -3051,7 +2668,6 @@ def _salvar_pdf_romaneio(
     palete: str | None = None,
     rua: str | None = None,
     triagem: str | None = None,
-    destino_exibicao: str | None = None,
     pasta_destino: str | Path | None = None,
     log=None,
 ) -> Path:
@@ -3087,7 +2703,6 @@ def _salvar_pdf_romaneio(
         palete=palete,
         rua=rua,
         triagem=triagem,
-        destino_exibicao=destino_exibicao,
         pasta_destino=pasta_destino,
         log=log,
     )
@@ -3115,7 +2730,9 @@ def associar_destinos_fraction(
         chave_unidade = _normalizar_unidade_fraction(grupo["ROTA"])
         correspondencias = por_nome.get(chave_unidade, [])
         contexto = f"unidade '{grupo['ROTA']}'"
-        codigo_preferencial = preferencias.get(chave_unidade)
+        codigo_preferencial = str(
+            grupo.get("CODIGO_DESTINO") or preferencias.get(chave_unidade) or ""
+        ).strip()
         if codigo_preferencial:
             correspondencias_preferenciais = [
                 destino
@@ -3147,90 +2764,16 @@ def associar_destinos_fraction(
 
 
 def adicionar_rotas_a_previa(tabela_base: pd.DataFrame, *, log=None) -> pd.DataFrame:
-    """Resolve a unidade por destino específico, cidade e depois UF."""
+    """Não infere unidades; a fila exige unidade atribuída manualmente."""
     tabela = tabela_base.copy()
-    coluna_destino = next(
-        (coluna for coluna in tabela if _normalizar_rota(coluna) == "DESTINO"),
-        None,
-    )
-    if coluna_destino is None:
-        raise ValueError("A base de entrada não contém a coluna 'Destino'.")
-
-    coluna_uf = next(
-        (
-            coluna
-            for coluna in tabela
-            if _normalizar_rota(coluna) in {"UF", "ESTADO"}
-        ),
-        None,
-    )
-    coluna_cidade = next(
-        (
-            coluna
-            for coluna in tabela
-            if _normalizar_rota(coluna) in {"CIDADE", "MUNICIPIO"}
-        ),
-        None,
-    )
-
-    try:
-        regras_rotas = carregar_regras_triagem_rotas()
-        codigos_preferenciais = carregar_codigos_preferenciais_unidades()
-        unidades = carregar_destinos_fraction()
-    except (FileNotFoundError, ValueError, json.JSONDecodeError) as erro:
-        raise ValueError(f"Não foi possível carregar a base de rotas: {erro}") from erro
-
-    def resolver(linha: pd.Series) -> str:
-        uf = _normalizar_uf(linha[coluna_uf]) if coluna_uf is not None else ""
-        cidade_valor = linha[coluna_cidade] if coluna_cidade is not None else ""
-        cidade = (
-            _normalizar_rota(str(cidade_valor))
-            if pd.notna(cidade_valor)
-            else ""
-        )
-        destino_valor = linha[coluna_destino]
-        destino = (
-            _normalizar_rota(str(destino_valor))
-            if pd.notna(destino_valor)
-            else ""
-        )
-        rota, _ = resolver_rota_por_localidade(
-            regras_rotas,
-            uf=uf,
-            cidade=cidade,
-            destino=destino,
-        )
-        return rota
-
-    tabela["Rota"] = tabela.apply(resolver, axis=1)
-    unidades_por_nome: dict[str, list[dict[str, str]]] = {}
-    for unidade in unidades:
-        unidades_por_nome.setdefault(
-            _normalizar_unidade_fraction(unidade["nome"]), []
-        ).append(unidade)
-    def resolver_codigo_rota(rota: object) -> str:
-        chave = _normalizar_unidade_fraction(rota)
-        correspondencias = unidades_por_nome.get(chave, [])
-        codigo_preferencial = codigos_preferenciais.get(chave)
-        if codigo_preferencial:
-            correspondencias = [
-                unidade
-                for unidade in correspondencias
-                if str(unidade["codigo"]).strip() == codigo_preferencial
-            ]
-        return (
-            str(correspondencias[0]["codigo"])
-            if len(correspondencias) == 1
-            else "Sem código"
-        )
-
-    tabela["Código da rota"] = tabela["Rota"].map(resolver_codigo_rota)
-    encontradas = int((~tabela["Rota"].isin(["Sem rota", "Rota ambígua"])).sum())
-    sem_rota = int(tabela["Rota"].eq("Sem rota").sum())
+    if "Rota" not in tabela:
+        tabela["Rota"] = ""
+    if "Código unidade" not in tabela:
+        tabela["Código unidade"] = ""
     _log(
         log,
-        f"Prévia de rotas por UF/cidade/destino: {encontradas}/{len(tabela)} "
-        f"pedido(s) com unidade atribuída; {sem_rota} sem regra.",
+        "A unidade não foi inferida pela localidade; selecione uma unidade "
+        "Fraction antes de gerar o romaneio.",
     )
     return tabela
 
@@ -3565,7 +3108,6 @@ def processar_manifestos(
                     palete=palete,
                     rua=rua,
                     triagem=triagem,
-                    destino_exibicao=rota,
                     pasta_destino=pasta_pdf,
                     log=log,
                 )
@@ -3583,7 +3125,6 @@ def processar_manifestos(
                         palete=palete,
                         rua=rua,
                         triagem=triagem,
-                        destino_exibicao=rota,
                         pasta_destino=pasta_pdf,
                         log=log,
                     )
@@ -3595,7 +3136,6 @@ def processar_manifestos(
                         palete=palete,
                         rua=rua,
                         triagem=triagem,
-                        destino_exibicao=rota,
                         pasta_destino=pasta_pdf,
                         log=log,
                     )
@@ -3647,7 +3187,7 @@ def executar_manifestos_romaneios(
     _log(log, f"Iniciando segunda etapa com a base revisada: {arquivo_base}.")
     if caminho.is_file():
         _log(log, f"Base selecionada: {caminho.stat().st_size} bytes.")
-    _log(log, "Lendo CTEs e rotas da base salva após Dar entrada.")
+    _log(log, "Lendo CTEs e unidades atribuídas manualmente à fila.")
     tabela = (
         tabela_previa.copy()
         if tabela_previa is not None
@@ -3664,7 +3204,7 @@ def executar_manifestos_romaneios(
     if rotas_ausentes:
         _log(
             log,
-            f"Ignorando {len(rotas_ausentes)} CTE(s) sem rota única: "
+            f"Ignorando {len(rotas_ausentes)} CTE(s) sem unidade selecionada: "
             + "; ".join(rotas_ausentes),
         )
     if codigos_preferenciais is None:
@@ -3682,8 +3222,8 @@ def executar_manifestos_romaneios(
         )
     if not grupos:
         raise ValueError(
-            "Nenhum grupo tem uma rota única e código de unidade configurados. "
-            "Confira Destino, rotas.json e unidades.json."
+            "Nenhum grupo tem uma unidade e um código selecionados. "
+            "Confira as filas manuais e unidades.json."
         )
 
     total_ctes = sum(len(grupo["LISTA_CTES"]) for grupo in grupos)

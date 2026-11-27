@@ -58,6 +58,7 @@ class FilaRomaneiosEmissao:
                     palete_origem TEXT NOT NULL,
                     triagem TEXT NOT NULL,
                     rota TEXT NOT NULL,
+                    codigo_unidade TEXT NOT NULL DEFAULT '',
                     destino TEXT NOT NULL,
                     uf TEXT NOT NULL,
                     cidade TEXT NOT NULL,
@@ -101,6 +102,11 @@ class FilaRomaneiosEmissao:
                         etiqueta, rua, triagem, palete_origem, arquivo_origem
                     )
                 );
+
+                CREATE TABLE IF NOT EXISTS configuracoes_fila (
+                    chave TEXT PRIMARY KEY,
+                    valor TEXT NOT NULL
+                );
                 """
             )
             colunas_etiquetas = {
@@ -117,6 +123,29 @@ class FilaRomaneiosEmissao:
                 conexao.execute(
                     "UPDATE etiquetas SET cte_base = cte "
                     "WHERE cte_base = '' AND cte != ''"
+                )
+            if "codigo_unidade" not in colunas_etiquetas:
+                conexao.execute(
+                    "ALTER TABLE etiquetas ADD COLUMN codigo_unidade "
+                    "TEXT NOT NULL DEFAULT ''"
+                )
+            migracao_manual = conexao.execute(
+                "SELECT valor FROM configuracoes_fila "
+                "WHERE chave = 'atribuicao_manual_unidade_v1'"
+            ).fetchone()
+            if migracao_manual is None:
+                # Unidades/triagens antigas vinham de rotas.json. Limpa apenas
+                # filas ainda abertas para que sejam atribuídas manualmente.
+                conexao.execute(
+                    "UPDATE etiquetas SET rota = '', triagem = '', codigo_unidade = '' "
+                    "WHERE estado = 'ABERTO'"
+                )
+                conexao.execute(
+                    "UPDATE etiquetas_conflito SET rota = '', triagem = ''"
+                )
+                conexao.execute(
+                    "INSERT INTO configuracoes_fila (chave, valor) "
+                    "VALUES ('atribuicao_manual_unidade_v1', 'concluida')"
                 )
             conexao.execute(
                 "CREATE INDEX IF NOT EXISTS idx_etiquetas_cte_base_estado "
@@ -585,7 +614,8 @@ class FilaRomaneiosEmissao:
                     shipments,
                 ).fetchone()["total"]
                 cursor = conexao.execute(
-                    f"UPDATE etiquetas SET rua = ?, estado = 'ABERTO' "
+                    "UPDATE etiquetas SET rua = ?, estado = 'ABERTO', "
+                    "rota = '', triagem = '', codigo_unidade = '' "
                     f"WHERE estado = 'CONFLITO' AND shipment_id IN ({placeholders})",
                     [rua_destino, *shipments],
                 )
@@ -642,6 +672,56 @@ class FilaRomaneiosEmissao:
                         (rota, triagem, etiqueta, rota, triagem)
                         for etiqueta, (rota, triagem) in atualizacoes.items()
                     ],
+                )
+                alteradas = max(cursor.rowcount, 0)
+                conexao.commit()
+            except Exception:
+                conexao.rollback()
+                raise
+        return alteradas
+
+    def atribuir_unidade_manual(
+        self,
+        shipment_ids: Iterable[str],
+        unidade: str,
+        codigo: str,
+        *,
+        status: str,
+    ) -> int:
+        """Atribui unidade/código aos pedidos selecionados na fila aberta."""
+        shipments = list(dict.fromkeys(_texto(item) for item in shipment_ids))
+        shipments = [shipment for shipment in shipments if shipment]
+        nome_unidade = _texto(unidade)
+        codigo_unidade = _texto(codigo)
+        status_normalizado = _chave(status)
+        if not shipments:
+            raise ValueError("Selecione ao menos um pedido para criar a fila.")
+        if not nome_unidade or not codigo_unidade:
+            raise ValueError("Selecione uma unidade Fraction válida.")
+
+        placeholders = ", ".join("?" for _ in shipments)
+        with closing(self._conectar()) as conexao:
+            conexao.execute("BEGIN IMMEDIATE")
+            try:
+                status_existentes = conexao.execute(
+                    "SELECT DISTINCT status FROM etiquetas "
+                    f"WHERE estado = 'ABERTO' AND shipment_id IN ({placeholders})",
+                    shipments,
+                ).fetchall()
+                status_alvo = [
+                    _texto(linha["status"])
+                    for linha in status_existentes
+                    if _chave(linha["status"]) == status_normalizado
+                ]
+                if not status_alvo:
+                    conexao.commit()
+                    return 0
+                status_placeholders = ", ".join("?" for _ in status_alvo)
+                cursor = conexao.execute(
+                    "UPDATE etiquetas SET rota = ?, codigo_unidade = ?, triagem = '' "
+                    f"WHERE estado = 'ABERTO' AND status IN ({status_placeholders}) "
+                    f"AND shipment_id IN ({placeholders})",
+                    [nome_unidade, codigo_unidade, *status_alvo, *shipments],
                 )
                 alteradas = max(cursor.rowcount, 0)
                 conexao.commit()
@@ -831,7 +911,13 @@ def _inteiro_ou_none(valor: object) -> int | None:
 
 
 def _chave(valor: object) -> str:
-    return " ".join(str(valor).strip().upper().split())
+    texto = unicodedata.normalize("NFKD", str(valor).strip().upper())
+    sem_acentos = "".join(
+        caractere
+        for caractere in texto
+        if not unicodedata.combining(caractere)
+    )
+    return " ".join(sem_acentos.split())
 
 
 def _nome_normalizado(valor: str) -> str:

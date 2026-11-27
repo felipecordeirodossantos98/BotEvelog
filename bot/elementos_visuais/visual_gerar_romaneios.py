@@ -12,25 +12,18 @@ import streamlit as st
 
 from servicos.fraction import (
     CredenciaisFractionInvalidasError,
-    associar_destinos_fraction,
-    carregar_codigos_preferenciais_unidades,
     carregar_destinos_fraction,
-    carregar_regras_triagem_rotas,
     executar_manifestos_romaneios,
-    listar_triagens_por_localidade,
     enviar_pdf_para_impressora_padrao,
-    mapear_rotas_para_grupos,
     preparar_lote_impressao_romaneios,
 )
 from automacoes.gerar_romaneios import (
     COLUNAS_RESULTADO,
     baixar_etiquetas_drive,
-    carregar_codigos_preferenciais_unidades_emissao,
     consultar_dados_performance_ctes,
     consultar_status_performance_ctes,
     montar_fila_emissao,
     preparar_estado_etiquetas_romaneio,
-    recalcular_rotas_fila_emissao,
     registrar_etiquetas_romaneio,
     selecionar_txt_novos_do_zip,
 )
@@ -53,7 +46,6 @@ from utils.interface import (
 from utils.config import (
     ARQUIVO_FILA_ROMANEIOS_EMISSAO,
     ARQUIVO_FILA_ROMANEIOS_ENTRADA,
-    ARQUIVO_ROTAS_ROMANEIOS,
     RESULTADOS_ROMANEIOS,
 )
 from utils.logs import criar_logger_execucao
@@ -92,51 +84,6 @@ def _normalizar_rota(valor: object) -> str:
     return " ".join(texto.upper().split())
 
 
-def _montar_tabela_rotas_json(
-    unidades_relevantes: set[str],
-) -> pd.DataFrame:
-    regras = carregar_regras_triagem_rotas(ARQUIVO_ROTAS_ROMANEIOS)
-    codigos_preferenciais = carregar_codigos_preferenciais_unidades()
-    relevantes = {_normalizar_rota(unidade) for unidade in unidades_relevantes}
-    linhas = []
-
-    for regra in regras:
-        unidade = str(regra["unidade"])
-        chave_unidade = _normalizar_rota(unidade)
-        if chave_unidade not in relevantes:
-            continue
-        linhas.append(
-            {
-                "Unidade": unidade,
-                "UF": ", ".join(regra["ufs"]),
-                "Cidade": ", ".join(regra["cidades"]),
-                "Destino": ", ".join(regra["destinos"]),
-                "Triagem": str(regra["triagem"]),
-                "Código preferencial": codigos_preferenciais.get(chave_unidade, ""),
-            }
-        )
-
-    linhas.sort(
-        key=lambda linha: (
-            _normalizar_rota(linha["Unidade"]),
-            linha["UF"],
-            _normalizar_rota(linha["Cidade"]),
-            _normalizar_rota(linha["Destino"]),
-        )
-    )
-    return pd.DataFrame(
-        linhas,
-        columns=[
-            "Triagem",
-            "UF",
-            "Cidade",
-            "Destino",
-            "Unidade",
-            "Código preferencial",
-        ],
-    )
-
-
 def _volume_divergente(linha: pd.Series) -> bool:
     volume_sistema = linha["Volumes Sistema"]
     if pd.isna(volume_sistema):
@@ -162,6 +109,7 @@ def _montar_tabela_fila_persistida(
             "CTEs por etiqueta",
             "Triagem",
             "Rota",
+            "Código unidade",
             "Origem",
             "Status",
         ]
@@ -170,7 +118,9 @@ def _montar_tabela_fila_persistida(
         return pd.DataFrame(columns=colunas)
 
     linhas = []
-    colunas_grupo = ["rua", "triagem", "rota", "shipment_id"]
+    colunas_grupo = [
+        "rua", "triagem", "rota", "codigo_unidade", "shipment_id"
+    ]
     for _, grupo in etiquetas_abertas.groupby(
         colunas_grupo,
         sort=False,
@@ -236,40 +186,13 @@ def _montar_tabela_fila_persistida(
                 "Manifesto": "",
                 "Triagem": str(primeira_preenchida("triagem") or ""),
                 "Rota": str(primeira_preenchida("rota") or ""),
+                "Código unidade": str(primeira_preenchida("codigo_unidade") or ""),
                 "Origem": str(primeira_preenchida("origem") or ""),
                 "Status": status_pedido,
             }
         )
 
     return pd.DataFrame(linhas, columns=colunas)
-
-
-def _recalcular_rotas_fila_aberta(
-    fila: FilaRomaneiosEmissao,
-    status_fila: str,
-    *,
-    log,
-) -> int:
-    tabela = _montar_tabela_fila_persistida(fila)
-    if tabela.empty or "Status" not in tabela.columns:
-        log(f"Fila {status_fila} sem pedidos abertos para recalcular rotas.")
-        return 0
-    tabela = tabela.loc[
-        tabela["Status"].fillna("").map(
-            lambda valor: _normalizar_rota(valor) == status_fila
-        )
-    ].copy()
-    if tabela.empty:
-        log(f"Fila {status_fila} sem pedidos abertos para recalcular rotas.")
-        return 0
-
-    recalculada = recalcular_rotas_fila_emissao(tabela, log=log)
-    atualizadas = fila.atualizar_rotas_abertas(recalculada)
-    log(
-        f"Rotas da fila {status_fila} reavaliadas pela configuração atual; "
-        f"{atualizadas} etiqueta(s) tiveram rota/triagem atualizadas."
-    )
-    return atualizadas
 
 
 def _montar_df_ctes_volume_fila(tabela: pd.DataFrame) -> pd.DataFrame:
@@ -293,25 +216,6 @@ def _montar_df_ctes_volume_fila(tabela: pd.DataFrame) -> pd.DataFrame:
                 }
             )
     return pd.DataFrame(linhas, columns=["CTE", "CTE Volume", "UF", "Cidade"])
-
-
-def _normalizar_cte_base_volume(valor: object) -> str:
-    if pd.isna(valor):
-        return ""
-    cte = str(valor).strip()
-    return cte[:-3] if cte.isdigit() and len(cte) == 17 else cte
-
-
-def _resumir_ctes_e_volumes(ctes: list[str]) -> tuple[int, int]:
-    ctes_unicos = list(
-        dict.fromkeys(str(cte).strip() for cte in ctes if str(cte).strip())
-    )
-    ctes_base = {
-        base
-        for cte in ctes_unicos
-        if (base := _normalizar_cte_base_volume(cte))
-    }
-    return len(ctes_base), len(ctes_unicos)
 
 
 def _extrair_ctes_ignorados(grupos_ignorados: list[str]) -> list[str]:
@@ -392,7 +296,6 @@ def _renderizar_atualizacao_fila(
     etiquetas_repetidas = 0
     ctes_com_status = 0
     etiquetas_com_status_atualizado = 0
-    etiquetas_com_rota_atualizada = 0
     erros: list[str] = []
     avisos: list[str] = []
 
@@ -543,7 +446,7 @@ def _renderizar_atualizacao_fila(
                             )
                             avisos.append(
                                 f"{quantidade_conflitos} etiqueta(s) foram isoladas "
-                                "por aparecerem em mais de uma rua/triagem; "
+                                "por aparecerem em mais de uma rua/coletor; "
                                 f"{pedidos_isolados} pedido(s) completo(s) ficaram "
                                 "fora das filas abertas para revisão manual."
                             )
@@ -590,28 +493,11 @@ def _renderizar_atualizacao_fila(
                 log(mensagem)
                 erros.append(mensagem)
 
-        try:
-            etiquetas_com_rota_atualizada = _recalcular_rotas_fila_aberta(
-                fila,
-                status_fila,
-                log=log,
-            )
-        except (FileNotFoundError, OSError, ValueError) as erro_rotas:
-            mensagem = (
-                "Não foi possível recalcular as rotas pela configuração atual: "
-                f"{type(erro_rotas).__name__}: {erro_rotas}"
-            )
-            log(mensagem)
-            avisos.append(mensagem)
-
         resumo = (
             f"Atualização concluída: {novas_etiquetas} etiqueta(s) nova(s), "
             f"{etiquetas_repetidas} já conhecida(s)."
         )
-        resumo += (
-            f" Rotas revisadas; {etiquetas_com_rota_atualizada} etiqueta(s) "
-            "tiveram rota/triagem atualizadas."
-        )
+        resumo += " UF, Cidade e Destino ficam disponíveis para montar filas manualmente."
         if ctes_abertos:
             resumo += (
                 f" Status retornado para {ctes_com_status}/{len(ctes_abertos)} "
@@ -773,21 +659,6 @@ def _renderizar_atualizacao_fila_entrada(arquivo_fila: Path) -> None:
             f"{etiquetas_finalizadas} etiqueta(s) foram retiradas das filas abertas."
         )
 
-    etiquetas_com_rota_atualizada = 0
-    erro_recalculo_rotas = ""
-    try:
-        etiquetas_com_rota_atualizada = _recalcular_rotas_fila_aberta(
-            fila,
-            "ENTRADA",
-            log=log,
-        )
-    except (FileNotFoundError, OSError, ValueError) as erro_rotas:
-        erro_recalculo_rotas = (
-            "Não foi possível recalcular as rotas pela configuração atual: "
-            f"{type(erro_rotas).__name__}: {erro_rotas}"
-        )
-        log(erro_recalculo_rotas)
-
     ctes_sem_retorno = [cte for cte in ctes_abertos if cte not in dados_por_cte]
     ctes_sem_status = [
         cte
@@ -844,21 +715,63 @@ def _renderizar_atualizacao_fila_entrada(arquivo_fila: Path) -> None:
             f"sem UF ou Cidade: {len(ctes_sem_localidade)}. "
             "Os valores anteriores foram mantidos quando não houve retorno. "
             f"{resumo_status_fila} "
-            f"Finalizados por transferência: {shipments_finalizados} pedido(s). "
-            f"Rotas revisadas; {etiquetas_com_rota_atualizada} etiqueta(s) "
-            "tiveram rota/triagem atualizadas."
+            f"Finalizados por transferência: {shipments_finalizados} pedido(s)."
         )
     else:
         success(
             f"Performance consultada para {len(ctes_abertos)} CTE(s); "
             f"{etiquetas_atualizadas} etiqueta(s) tiveram dados alterados. "
             f"{resumo_status_fila} "
-            f"Finalizados por transferência: {shipments_finalizados} pedido(s). "
-            f"Rotas revisadas; {etiquetas_com_rota_atualizada} etiqueta(s) "
-            "tiveram rota/triagem atualizadas."
+            f"Finalizados por transferência: {shipments_finalizados} pedido(s)."
         )
-    if erro_recalculo_rotas:
-        warning(erro_recalculo_rotas)
+
+
+def _valor_filtro_localidade(valor: object) -> str:
+    if valor is None or pd.isna(valor) or not str(valor).strip():
+        return "(sem informação)"
+    return " ".join(str(valor).strip().split())
+
+
+def _filtrar_localidades_sincronizadas(
+    tabela: pd.DataFrame,
+    chave_widget: str,
+) -> pd.DataFrame:
+    campos = ("UF", "Cidade", "Destino")
+    valores: dict[str, str] = {}
+    colunas = st.columns([1, 1, 1, 3])
+    for campo, coluna_ui in zip(campos, colunas[:3]):
+        candidatas = tabela
+        for outro_campo in campos:
+            if outro_campo == campo:
+                continue
+            selecionado = st.session_state.get(
+                f"{chave_widget}_filtro_{outro_campo.casefold()}", "Todos"
+            )
+            if selecionado != "Todos":
+                candidatas = candidatas.loc[
+                    candidatas[outro_campo].map(_valor_filtro_localidade)
+                    == selecionado
+                ]
+        opcoes = [
+            "Todos",
+            *sorted(
+                set(candidatas[campo].map(_valor_filtro_localidade)),
+                key=_normalizar_rota,
+            ),
+        ]
+        chave = f"{chave_widget}_filtro_{campo.casefold()}"
+        if st.session_state.get(chave, "Todos") not in opcoes:
+            st.session_state[chave] = "Todos"
+        with coluna_ui:
+            valores[campo] = st.selectbox(campo, opcoes, key=chave)
+
+    filtrada = tabela
+    for campo, selecionado in valores.items():
+        if selecionado != "Todos":
+            filtrada = filtrada.loc[
+                filtrada[campo].map(_valor_filtro_localidade) == selecionado
+            ]
+    return filtrada.copy()
 
 
 def _renderizar_fila_romaneios(
@@ -895,28 +808,6 @@ def _renderizar_fila_romaneios(
                 lambda valor: _normalizar_rota(valor) == status_fila
             )
         ].copy()
-    if not tabela.empty:
-        try:
-            tabela_recalculada = recalcular_rotas_fila_emissao(tabela)
-            etiquetas_atualizadas = fila.atualizar_rotas_abertas(tabela_recalculada)
-            if etiquetas_atualizadas:
-                tabela = _montar_tabela_fila_persistida(fila)
-                if not tabela.empty and "Status" in tabela.columns:
-                    tabela = tabela.loc[
-                        tabela["Status"].fillna("").map(
-                            lambda valor: _normalizar_rota(valor) == status_fila
-                        )
-                    ].copy()
-                st.caption(
-                    f"Rotas atualizadas pela configuração atual para "
-                    f"{etiquetas_atualizadas} etiqueta(s) da fila aberta."
-                )
-        except (FileNotFoundError, OSError, ValueError) as erro:
-            warning(
-                "Não foi possível recalcular as rotas das filas abertas; "
-                f"os dados salvos foram mantidos. Detalhe: {erro}"
-            )
-
     etiquetas_conflito = fila.carregar_etiquetas_conflito()
     if not etiquetas_conflito.empty and "Status" in etiquetas_conflito.columns:
         etiquetas_conflito = etiquetas_conflito.loc[
@@ -980,7 +871,7 @@ def _renderizar_fila_romaneios(
         ].copy()
 
     if status_fila == "ENTRADA" and not etiquetas_conflito.empty:
-        st.markdown("#### Etiquetas isoladas por triagem")
+        st.markdown("#### Etiquetas isoladas em mais de uma rua")
         st.dataframe(
             etiquetas_conflito,
             hide_index=True,
@@ -991,7 +882,7 @@ def _renderizar_fila_romaneios(
         pedidos_conflito = etiquetas_conflito["ShipmentId"].nunique()
         warning(
             f"{etiquetas_conflito['Etiqueta'].nunique()} etiqueta(s) estão "
-            "isoladas por aparecerem em mais de uma rua/triagem; "
+            "isoladas por aparecerem em mais de uma rua/coletor; "
             f"{pedidos_conflito} pedido(s) completo(s) foram retirados das filas "
             "abertas para revisão manual."
         )
@@ -1015,7 +906,6 @@ def _renderizar_fila_romaneios(
                     coluna: (coluna, valores_unicos)
                     for coluna in (
                         "Rua",
-                        "Triagem",
                         "Palete de origem",
                         "Rota",
                         "Destino",
@@ -1104,136 +994,6 @@ def _renderizar_fila_romaneios(
     if resultado_atual.get("resumo_envio"):
         success(resultado_atual["resumo_envio"])
 
-    configuracao_colunas_fila = {
-        "Rua": st.column_config.TextColumn("Rua"),
-        "Palete de origem": st.column_config.TextColumn("Palete de origem"),
-        "CTE": st.column_config.TextColumn("CTE"),
-        "ShipmentId": st.column_config.TextColumn("ShipmentId"),
-        "Etiquetas do pedido": st.column_config.TextColumn(
-            "Etiquetas do pedido", width="large"
-        ),
-        "CTEs para romaneio": st.column_config.TextColumn(
-            "CTEs para romaneio", width="large"
-        ),
-        "UF": st.column_config.TextColumn("UF"),
-        "Cidade": st.column_config.TextColumn("Cidade"),
-        "Destino": st.column_config.TextColumn("Destino"),
-        "Triagem": st.column_config.TextColumn("Triagem", width="large"),
-        "Rota": st.column_config.TextColumn("Rota"),
-        "Status": st.column_config.TextColumn("Status"),
-    }
-    tabela_dashboard = tabela.loc[
-        tabela["Status"].fillna("").map(
-            lambda valor: _normalizar_rota(valor) == status_fila
-        )
-    ].copy()
-    if status_fila == "ENTRADA":
-        tabela_dashboard["_CTE base"] = tabela_dashboard["CTE"].map(
-            _normalizar_cte_base_volume
-        )
-        tabela_dashboard["_Triagem para resumo"] = tabela_dashboard[
-            "Triagem"
-        ].fillna("").astype(str)
-        tabela_dashboard["_Rota para resumo"] = tabela_dashboard[
-            "Rota"
-        ].fillna("").astype(str)
-        eh_teca_matriz = tabela_dashboard["Rota"].fillna("").map(
-            lambda valor: _normalizar_rota(valor) == "TC TECA MATRIZ"
-        )
-        tabela_dashboard.loc[eh_teca_matriz, "_Triagem para resumo"] = (
-            "__FILA_TC_TECA_MATRIZ__"
-        )
-        tabela_dashboard.loc[eh_teca_matriz, "_Rota para resumo"] = (
-            "TC TECA MATRIZ"
-        )
-        tabela_dashboard["_Volumes para romaneio"] = tabela_dashboard[
-            "CTEs para romaneio"
-        ].map(
-            lambda valor: len(
-                {
-                    cte.strip()
-                    for cte in str(valor).splitlines()
-                    if cte.strip()
-                }
-            )
-        )
-        resumo_abertos = (
-            tabela_dashboard.groupby(
-                ["_Triagem para resumo", "_Rota para resumo"], dropna=False
-            )
-            .agg(
-                Triagem=(
-                    "Triagem",
-                    lambda valores: ", ".join(
-                        dict.fromkeys(
-                            str(valor).strip()
-                            for valor in valores
-                            if str(valor).strip()
-                        )
-                    ),
-                ),
-                Rota=("_Rota para resumo", "first"),
-                Pedidos=("ShipmentId", "nunique"),
-                CTEs=("_CTE base", "nunique"),
-                Volumes=("_Volumes para romaneio", "sum"),
-            )
-            .reset_index()
-            .drop(columns=["_Triagem para resumo", "_Rota para resumo"])
-            [["Triagem", "Rota", "Pedidos", "CTEs", "Volumes"]]
-            if not tabela_dashboard.empty
-            else pd.DataFrame(columns=["Triagem", "Rota", "Pedidos", "CTEs", "Volumes"])
-        )
-    else:
-        colunas_resumo = ["Rua", "Triagem", "Rota"]
-        resumo_abertos = (
-            tabela_dashboard.groupby(colunas_resumo, dropna=False)
-            .agg(Pedidos=("ShipmentId", "nunique"))
-            .reset_index()
-            if not tabela_dashboard.empty
-            else pd.DataFrame(columns=[*colunas_resumo, "Pedidos"])
-        )
-    if not resumo_abertos.empty:
-        st.markdown(
-            "#### Pedidos disponíveis por triagem"
-            if status_fila == "ENTRADA"
-            else "#### Resumo das filas abertas"
-        )
-        st.dataframe(resumo_abertos, hide_index=True, width="stretch")
-
-    # Detalhamento da rua já selecionada no filtro acima: aqui só se escolhe
-    # a triagem e se exibem os pedidos no mesmo formato da tabela sem rota.
-    if status_fila != "ENTRADA" and not tabela.empty:
-        with st.expander("Detalhes", expanded=False):
-            triagens_disponiveis = sorted(
-                {
-                    str(valor).strip()
-                    for valor in tabela["Triagem"].fillna("").astype(str)
-                    if str(valor).strip()
-                },
-                key=_normalizar_rota,
-            )
-            if not triagens_disponiveis:
-                st.info("Não há triagens disponíveis nesta rua.")
-            else:
-                triagem_selecionada_detalhes = st.selectbox(
-                    "Triagem",
-                    triagens_disponiveis,
-                    key=f"{chave_widget}_detalhes_triagem",
-                )
-                pedidos_triagem = tabela.loc[
-                    tabela["Triagem"].fillna("").astype(str).str.strip()
-                    == triagem_selecionada_detalhes
-                ].copy()
-                tabela_detalhes = _preparar_df_exibicao_romaneios(
-                    pedidos_triagem
-                )
-                st.dataframe(
-                    tabela_detalhes,
-                    hide_index=True,
-                    width="stretch",
-                    column_config=configuracao_colunas_fila,
-                )
-
     divergencias = tabela[tabela.apply(_volume_divergente, axis=1)]
     if not divergencias.empty:
         warning(
@@ -1247,7 +1007,6 @@ def _renderizar_fila_romaneios(
             for _, linha in divergencias.iterrows():
                 shipment_id = str(linha["ShipmentId"])
                 rua = str(linha.get("Rua", "Sem rua"))
-                triagem = str(linha.get("Triagem", "Sem triagem"))
                 palete = str(linha.get("Palete de origem", "Sem palete"))
                 etiquetas_token = str(linha.get("Etiquetas do pedido", ""))
                 token_confirmacao = (
@@ -1259,7 +1018,7 @@ def _renderizar_fila_romaneios(
                     len(etiquetas_faltantes.splitlines()) if etiquetas_faltantes else 0
                 )
                 autorizar = st.checkbox(
-                    f"Autorizar {rua} / {triagem} — ShipmentId {shipment_id}: "
+                    f"Autorizar {rua} — ShipmentId {shipment_id}: "
                     f"Volume na Performance "
                     f"{int(linha['Volumes Sistema'])}; etiquetas bipadas "
                     f"{int(linha['Volumes Etiquetas'])}; "
@@ -1298,198 +1057,160 @@ def _renderizar_fila_romaneios(
         if _volume_divergente(linha) and token_confirmacao not in confirmacoes:
             tabela_envio.at[indice, "CTEs para dar entrada"] = ""
 
-    status_alvo = tabela_envio["Status"].fillna("").map(
-        lambda valor: _normalizar_rota(valor) == status_fila
+    coluna_ctes_romaneio = (
+        "CTEs para romaneio"
+        if status_fila == "ENTRADA"
+        else "CTEs para dar entrada"
     )
-
-    rota_original = tabela["Rota"].fillna("").astype(str).str.strip()
-    sem_rota_ou_ambigua = tabela.loc[
-        rota_original.isin({"", "Sem rota", "Rota ambígua"})
-    ].copy()
-    grupos, grupos_ignorados = mapear_rotas_para_grupos(
-        tabela_envio.loc[status_alvo],
-        separar_por_rua_triagem=status_fila != "ENTRADA",
-        separar_por_triagem=status_fila == "ENTRADA",
-        agrupar_triagens_por_rota=(
-            {"TC TECA MATRIZ"} if status_fila == "ENTRADA" else set()
-        ),
-    )
-    codigos_preferenciais = carregar_codigos_preferenciais_unidades_emissao()
-    grupos_validos, destinos_pendentes = associar_destinos_fraction(
-        grupos,
-        carregar_destinos_fraction(),
-        codigos_preferenciais=codigos_preferenciais,
-    )
-
-    rotas_prontas = {grupo["ROTA"] for grupo in grupos_validos}
-
-    if not sem_rota_ou_ambigua.empty:
-        st.markdown("#### Sem rota ou com mais de uma rota")
-        tabela_sem_rota = _preparar_df_exibicao_romaneios(
-            sem_rota_ou_ambigua
+    if tabela_envio.empty:
+        tabela_manual = tabela_envio.copy()
+        shipments_selecionados: list[str] = []
+    else:
+        tabela_manual = _filtrar_localidades_sincronizadas(
+            tabela_envio,
+            chave_widget,
         )
-        regras_rotas = carregar_regras_triagem_rotas(ARQUIVO_ROTAS_ROMANEIOS)
-        for indice, linha in tabela_sem_rota.iterrows():
-            if _normalizar_rota(linha.get("Rota", "")) != "ROTA AMBIGUA":
-                continue
-            triagens = listar_triagens_por_localidade(
-                regras_rotas,
-                uf=linha.get("UF", ""),
-                cidade=linha.get("Cidade", ""),
-                destino=linha.get("Destino", ""),
-                triagem=linha.get("Triagem", ""),
-            )
-            if triagens:
-                tabela_sem_rota.at[indice, "Triagem"] = " • ".join(triagens)
-        if status_fila == "ENTRADA":
-            tabela_sem_rota = tabela_sem_rota.drop(
-                columns=["Rua", "Palete de origem"],
-                errors="ignore",
-            )
-        st.dataframe(
-            tabela_sem_rota,
+        st.markdown("#### Pedidos para gerar romaneio")
+        st.caption(
+            "Filtre por UF, Cidade e Destino, marque os pedidos, escolha a unidade "
+            "Fraction e clique em Gerar romaneio."
+        )
+        tabela_editor = pd.DataFrame(
+            {
+                "Selecionar": False,
+                **(
+                    {"Rua": tabela_manual["Rua"]}
+                    if status_fila != "ENTRADA"
+                    else {}
+                ),
+                "Palete de origem": tabela_manual["Palete de origem"],
+                "CTE": tabela_manual["CTE"],
+                "ShipmentId": tabela_manual["ShipmentId"],
+                coluna_ctes_romaneio: tabela_manual[coluna_ctes_romaneio],
+                "UF": tabela_manual["UF"],
+                "Cidade": tabela_manual["Cidade"],
+                "Destino": tabela_manual["Destino"],
+                "Unidade atual": tabela_manual["Rota"],
+                "Status": tabela_manual["Status"],
+            },
+            index=tabela_manual.index,
+        )
+        hash_tabela_manual = sha256(
+            "\n".join(
+                f"{linha.get('ShipmentId', '')}|{linha.get('Rota', '')}|"
+                f"{linha.get('Código unidade', '')}"
+                for _, linha in tabela_manual.iterrows()
+            ).encode("utf-8")
+        ).hexdigest()[:12]
+        dados_editados = st.data_editor(
+            tabela_editor,
+            key=f"{chave_widget}_selecao_manual_{hash_tabela_manual}",
             hide_index=True,
             width="stretch",
-            column_config=configuracao_colunas_fila,
+            num_rows="fixed",
+            disabled=[coluna for coluna in tabela_editor if coluna != "Selecionar"],
+            column_config={
+                "Selecionar": st.column_config.CheckboxColumn(
+                    "Selecionar", help="Marque os pedidos que entrarão nesta fila."
+                ),
+                "Rua": st.column_config.TextColumn("Rua", width="small"),
+                "CTE": st.column_config.TextColumn("CTE"),
+                "ShipmentId": st.column_config.TextColumn("ShipmentId"),
+                coluna_ctes_romaneio: st.column_config.TextColumn(
+                    coluna_ctes_romaneio, width="large"
+                ),
+                "UF": st.column_config.TextColumn("UF", width="small"),
+                "Cidade": st.column_config.TextColumn("Cidade"),
+                "Destino": st.column_config.TextColumn("Destino"),
+                "Unidade atual": st.column_config.TextColumn("Unidade atual"),
+            },
         )
-
-    rotas_sem_unidade = {
-        grupo["ROTA"]
-        for grupo in grupos
-        if grupo["ROTA"] not in rotas_prontas
+        shipments_selecionados = dados_editados.loc[
+            dados_editados["Selecionar"].fillna(False), "ShipmentId"
+        ].astype(str).str.strip().tolist()
+    unidades = carregar_destinos_fraction()
+    unidade_por_opcao = {
+        f"{unidade['nome']} · {unidade['codigo']}": unidade
+        for unidade in unidades
     }
-    if destinos_pendentes:
-        warning(
-            f"{len(destinos_pendentes)} grupo(s) não têm unidade única no catálogo "
-            "do Fraction e ficarão fora do envio."
+    unidade_selecionada = None
+    if unidade_por_opcao and not tabela_envio.empty:
+        opcoes_unidade = list(unidade_por_opcao)
+        unidade_opcao = st.selectbox(
+            "Unidade Fraction",
+            opcoes_unidade,
+            key=f"{chave_widget}_unidade_manual",
         )
-    if grupos_ignorados:
-        motivo_ignorado = (
-            "faltou unidade, triagem ou CTE válido."
-            if status_fila == "ENTRADA"
-            else "faltou unidade, Rua, triagem ou CTE válido."
-        )
-        ctes_ignorados = _extrair_ctes_ignorados(grupos_ignorados)
-        quantidade_ctes, quantidade_volumes = _resumir_ctes_e_volumes(
-            ctes_ignorados
-        )
-        if not ctes_ignorados:
-            quantidade_ctes = len(grupos_ignorados)
-            quantidade_volumes = len(grupos_ignorados)
-        warning(
-            f"{quantidade_ctes} CTE(s), totalizando {quantidade_volumes} "
-            f"volume(s), não entraram em romaneios porque {motivo_ignorado}"
-        )
-    if rotas_sem_unidade:
-        tabela_mapa_rotas = _montar_tabela_rotas_json(rotas_sem_unidade)
-        if not tabela_mapa_rotas.empty:
-            st.markdown("#### Regras de rota no JSON")
-            st.dataframe(
-                tabela_mapa_rotas,
-                hide_index=True,
-                width="stretch",
-                column_config={
-                    "Triagem": st.column_config.TextColumn("Triagem", width="small"),
-                    "Unidade": st.column_config.TextColumn("Unidade"),
-                    "UF": st.column_config.TextColumn("UF"),
-                    "Cidade": st.column_config.TextColumn("Cidade"),
-                    "Destino": st.column_config.TextColumn("Destino"),
-                    "Código preferencial": st.column_config.TextColumn(
-                        "Código preferencial"
-                    ),
-                },
-            )
+        unidade_selecionada = unidade_por_opcao[unidade_opcao]
+    elif not unidade_por_opcao and not tabela_envio.empty:
+        st.warning("O catálogo unidades.json não contém unidades ativas.")
+
     selecao_grupo = None
     tabela_grupo = tabela_envio.iloc[0:0].copy()
-    if grupos_validos:
-        grupo_por_opcao: dict[str, dict] = {}
-        for grupo in grupos_validos:
-            if status_fila == "ENTRADA":
-                chave_grupo = (
-                    str(grupo.get("TRIAGEM", "")),
-                    str(grupo.get("ROTA", "")),
-                )
-            else:
-                chave_grupo = (
-                    str(grupo.get("RUA", "")),
-                    str(grupo.get("TRIAGEM", "")),
-                    str(grupo.get("ROTA", "")),
-                )
-            quantidade_ctes, quantidade_volumes = _resumir_ctes_e_volumes(
-                grupo["LISTA_CTES"]
-            )
-            if status_fila == "ENTRADA":
-                opcao = (
-                    f"Triagem {chave_grupo[0]} · {chave_grupo[1]} "
-                    f"({quantidade_ctes} CTE(s), {quantidade_volumes} volume(s))"
-                )
-            else:
-                opcao = (
-                    f"{chave_grupo[0]} · {chave_grupo[1]} · {chave_grupo[2]} "
-                    f"({quantidade_ctes} CTE(s), {quantidade_volumes} volume(s))"
-                )
-            grupo_por_opcao[opcao] = grupo
-        coluna_seletor_fila, _ = st.columns([1, 1])
-        with coluna_seletor_fila:
-            opcao_selecionada = st.selectbox(
-                "Fila por triagem"
-                if status_fila == "ENTRADA"
-                else "Fila de romaneio",
-                list(grupo_por_opcao),
-                key=f"{chave_widget}_grupo_selecionado",
-            )
-        selecao_grupo = grupo_por_opcao[opcao_selecionada]
-        if status_fila == "ENTRADA":
-            triagens_selecionadas = set(
-                _normalizar_rota(triagem)
-                for triagem in (
-                    selecao_grupo.get("TRIAGENS")
-                    or [str(selecao_grupo.get("TRIAGEM", ""))]
-                )
-            )
-            rota_selecionada = _normalizar_rota(
-                selecao_grupo.get("ROTA", "")
-            )
-        else:
-            chave_selecionada = (
-                str(selecao_grupo.get("RUA", "")),
-                str(selecao_grupo.get("TRIAGEM", "")),
-                str(selecao_grupo.get("ROTA", "")),
-            )
-        def pertence_ao_grupo(linha: pd.Series) -> bool:
-            if status_fila == "ENTRADA":
-                return (
-                    _normalizar_rota(linha.get("Triagem", ""))
-                    in triagens_selecionadas
-                    and _normalizar_rota(linha.get("Rota", ""))
-                    == rota_selecionada
-                )
-            return (
-                str(linha.get("Rua", "")),
-                str(linha.get("Triagem", "")),
-                str(linha.get("Rota", "")),
-            ) == chave_selecionada
+    enviar = False
+    if not tabela_envio.empty and unidade_selecionada:
+        enviar = st.button(
+            "Gerar romaneio",
+            type="primary",
+            key=f"{chave_widget}_enviar",
+            width=LARGURA_BOTAO,
+            disabled=not shipments_selecionados or not geracao_disponivel,
+        )
 
-        tabela_grupo = tabela_envio.loc[
-            tabela_envio.apply(pertence_ao_grupo, axis=1)
+    if enviar:
+        selecionados = tabela_manual.loc[
+            tabela_manual["ShipmentId"].astype(str).str.strip().isin(
+                shipments_selecionados
+            )
         ].copy()
-
-        if status_fila == "ENTRADA" and not tabela_grupo.empty:
-            st.markdown("#### Pedidos da triagem selecionada")
-            st.dataframe(
-                _preparar_df_exibicao_romaneios(tabela_grupo),
-                hide_index=True,
-                width="stretch",
-                column_config=configuracao_colunas_fila,
+        ruas_selecionadas = sorted(
+            {
+                str(valor).strip()
+                for valor in selecionados.get("Rua", pd.Series(dtype=str))
+                if pd.notna(valor) and str(valor).strip()
+            },
+            key=_normalizar_rota,
+        )
+        ctes_selecionados = list(dict.fromkeys(
+            cte.strip()
+            for valor in selecionados[coluna_ctes_romaneio].tolist()
+            for cte in str(valor).splitlines()
+            if cte.strip() and cte.strip().lower() != "nan"
+        ))
+        if status_fila != "ENTRADA" and len(ruas_selecionadas) != 1:
+            error("Selecione pedidos de uma única rua para gerar o romaneio.")
+            enviar = False
+        elif not ctes_selecionados:
+            error(
+                "Os pedidos selecionados não têm CTEs liberados. Confirme as "
+                "divergências de volume antes de gerar o romaneio."
             )
-
-    enviar = st.button(
-        "Gerar romaneio",
-        type="primary",
-        key=f"{chave_widget}_enviar",
-        width=LARGURA_BOTAO,
-        disabled=(selecao_grupo is None or not geracao_disponivel),
-    )
+            enviar = False
+        else:
+            try:
+                atribuidas = fila.atribuir_unidade_manual(
+                    shipments_selecionados,
+                    unidade_selecionada["nome"],
+                    unidade_selecionada["codigo"],
+                    status=status_fila,
+                )
+                if not atribuidas:
+                    raise RuntimeError(
+                        "Os pedidos selecionados não estão mais abertos nesta fila."
+                    )
+                selecionados["Rota"] = unidade_selecionada["nome"]
+                selecionados["Código unidade"] = unidade_selecionada["codigo"]
+                tabela_grupo = selecionados
+                selecao_grupo = {
+                    "RUA": ruas_selecionadas[0] if ruas_selecionadas else "",
+                    "TRIAGEM": "",
+                    "ROTA": unidade_selecionada["nome"],
+                    "CODIGO_DESTINO": unidade_selecionada["codigo"],
+                    "LISTA_CTES": ctes_selecionados,
+                }
+            except Exception as erro:
+                error(f"Não foi possível preparar a fila: {erro}")
+                enviar = False
 
     if enviar and selecao_grupo is not None:
         _, log_visual = criar_painel_execucao("logs_gerar_romaneios")
@@ -1500,8 +1221,13 @@ def _renderizar_fila_romaneios(
         )
         try:
             rua_selecionada = str(selecao_grupo.get("RUA") or "")
-            triagem_selecionada = str(selecao_grupo.get("TRIAGEM") or "")
             rota_selecionada = str(selecao_grupo.get("ROTA") or "")
+            codigo_unidade_selecionada = str(
+                selecao_grupo.get("CODIGO_DESTINO") or ""
+            )
+            codigos_preferenciais = {
+                rota_selecionada: codigo_unidade_selecionada
+            }
             coluna_ctes_romaneio = (
                 "CTEs para romaneio"
                 if status_fila == "ENTRADA"
@@ -1525,14 +1251,15 @@ def _renderizar_fila_romaneios(
             ].copy()
             if status_fila == "ENTRADA":
                 log(
-                    f"Funcionário selecionou triagem {triagem_selecionada} / "
-                    f"{rota_selecionada}; {len(ctes_selecionados)} CTE(s) "
+                    f"Funcionário selecionou a unidade {rota_selecionada} "
+                    f"({codigo_unidade_selecionada}); "
+                    f"{len(ctes_selecionados)} CTE(s) "
                     "serão enviados."
                 )
             else:
                 log(
                     f"Funcionário selecionou {rua_selecionada} / "
-                    f"{triagem_selecionada} / {rota_selecionada}; "
+                    f"{rota_selecionada} ({codigo_unidade_selecionada}); "
                     f"{len(ctes_selecionados)} CTE(s) serão enviados."
                 )
 
@@ -1551,11 +1278,10 @@ def _renderizar_fila_romaneios(
                     )
                 quantidade_fechada = fila.fechar_romaneio(
                     rua=rua_selecionada,
-                    triagem=triagem_selecionada,
+                    triagem="",
                     rota=rota_selecionada,
                     etiquetas=etiquetas_grupo,
                     caminho_pdf=caminho_pdf,
-                    triagens=selecao_grupo.get("TRIAGENS"),
                 )
                 shipments_grupo = list(dict.fromkeys(
                     str(shipment_id).strip()
@@ -1572,22 +1298,22 @@ def _renderizar_fila_romaneios(
                 registrar_etiquetas_romaneio(
                     etiquetas_grupo,
                     contexto=(
-                        f"romaneio gerado — "
+                        "romaneio gerado — "
                         + (
-                            f"triagem {triagem_selecionada}"
+                            f"unidade {rota_selecionada}"
                             if status_fila == "ENTRADA"
-                            else f"{rua_selecionada} / {triagem_selecionada}"
+                            else f"{rua_selecionada} / {rota_selecionada}"
                         )
-                        + f", rota '{rota_selecionada}', "
+                        + f", código {codigo_unidade_selecionada}, "
                         f"PDF '{caminho_pdf}'"
                     ),
                     status_fila=status_fila,
                     log=log,
                 )
                 identificacao_fila = (
-                    f"triagem {triagem_selecionada}"
+                    f"unidade {rota_selecionada}"
                     if status_fila == "ENTRADA"
-                    else f"{rua_selecionada} / {triagem_selecionada}"
+                    else f"{rua_selecionada} / {rota_selecionada}"
                 )
                 log(
                     f"Fila fechada no SQLite: {quantidade_fechada} etiqueta(s) "
@@ -1599,42 +1325,39 @@ def _renderizar_fila_romaneios(
                 f"{datetime.now():%Y-%m-%d_%H-%M-%S-%f}"
             )
             tabela_execucao = tabela_grupo
-            if status_fila == "ENTRADA" and selecao_grupo.get("TRIAGENS"):
-                tabela_execucao = tabela_grupo.copy()
-                tabela_execucao["Triagem"] = triagem_selecionada
             with st.spinner(
                 (
-                    f"Gerando romaneio da triagem {triagem_selecionada}..."
+                    f"Gerando romaneio para {rota_selecionada}..."
                     if status_fila == "ENTRADA"
                     else f"Gerando romaneio de {rua_selecionada} / "
-                    f"{triagem_selecionada}..."
+                    f"{rota_selecionada}..."
                 )
             ):
                 processamento = executar_manifestos_romaneios(
                     (
-                        f"Fila Entrada — triagem {triagem_selecionada}"
+                        f"Fila Entrada — {rota_selecionada}"
                         if status_fila == "ENTRADA"
-                        else f"Fila {rua_selecionada} / {triagem_selecionada}"
+                        else f"Fila {rua_selecionada} / {rota_selecionada}"
                     ),
                     tabela_previa=tabela_execucao,
                     codigos_preferenciais=codigos_preferenciais,
-                    separar_por_rua_triagem=status_fila != "ENTRADA",
-                    separar_por_triagem=status_fila == "ENTRADA",
+                    separar_por_rua_triagem=False,
+                    separar_por_triagem=False,
                     pasta_destino_pdf=pasta_execucao_pdf,
                     ao_concluir_grupo=registrar_grupo_concluido,
                     log=log,
                 )
             if status_fila == "ENTRADA":
                 mensagem = (
-                    f"Romaneio concluído para triagem {triagem_selecionada} / "
-                    f"{rota_selecionada}: {processamento['ctes_manifesto']} CTE(s), "
+                    f"Romaneio concluído para {rota_selecionada}: "
+                    f"{processamento['ctes_manifesto']} CTE(s), "
                     f"{len(processamento['arquivos_pdf'])} PDF(s). "
-                    "Os pedidos desta triagem foram retirados da fila aberta."
+                    "Os pedidos desta fila foram retirados da fila aberta."
                 )
             else:
                 mensagem = (
                     f"Romaneio concluído para {rua_selecionada} / "
-                    f"{triagem_selecionada}: "
+                    f"{rota_selecionada}: "
                     f"{processamento['ctes_manifesto']} CTE(s), "
                     f"{len(processamento['arquivos_pdf'])} PDF(s). "
                     "A fila foi encerrada e as próximas etiquetas abrirão um novo lote."

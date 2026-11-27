@@ -22,11 +22,8 @@ from automacoes.dar_entrada_pedidos import (
     agrupar_etiquetas_importadas,
 )
 from servicos.fraction import (
-    carregar_codigos_preferenciais_unidades,
-    carregar_regras_triagem_rotas,
     consultar_ctes_por_etiquetas_fraction,
     consultar_shipments_no_fraction,
-    resolver_rota_por_localidade,
 )
 from utils.config import (
     ARQUIVO_ETIQUETAS_ROMANEIOS_ENTRADA,
@@ -270,69 +267,21 @@ def _normalizar_shipment_id(valor: object) -> str:
     return shipment_id
 
 
-def carregar_codigos_preferenciais_unidades_emissao() -> dict[str, str]:
-    """Retorna o código preferencial da unidade quando o nome não é único."""
-    return carregar_codigos_preferenciais_unidades()
-
-
-def _adicionar_rota(
+def _adicionar_colunas_unidade_manual(
     tabela: pd.DataFrame,
     *,
     log: Callable[[str], None] | None = None,
 ) -> pd.DataFrame:
-    regras_rotas = carregar_regras_triagem_rotas()
+    """Mantém localidade e deixa a unidade para seleção manual na interface."""
     resultado = tabela.copy()
-
-    def resolver(linha: pd.Series) -> tuple[str, str]:
-        uf = _normalizar_uf(linha.get("UF", ""))
-        cidade = _normalizar_rota(_normalizar_valor(linha.get("Cidade", "")))
-        destino = _normalizar_rota(_normalizar_valor(linha.get("Destino", "")))
-        origem_palete = _normalizar_valor(linha.get("Palete de origem", ""))
-        encontrado_palete = re.search(
-            r"(?:^|[·•])\s*Palete\s+(.+?)\s*$",
-            origem_palete,
-            flags=re.IGNORECASE,
+    resultado["Rota"] = ""
+    resultado["Triagem"] = ""
+    if log is not None:
+        _log_performance_emissao(
+            log,
+            "Unidades e triagens não foram atribuídas automaticamente; "
+            "a seleção será feita manualmente na fila de romaneios.",
         )
-        triagem_persistida = _normalizar_valor(linha.get("Triagem", ""))
-        triagem_palete = triagem_persistida or (
-            encontrado_palete.group(1).strip() if encontrado_palete else ""
-        )
-        rota, triagem = resolver_rota_por_localidade(
-            regras_rotas,
-            uf=uf,
-            cidade=cidade,
-            destino=destino,
-            triagem=triagem_palete,
-        )
-        if triagem_palete and _normalizar_rota(rota) == "SEM ROTA":
-            rota_atualizada, triagem_atualizada = resolver_rota_por_localidade(
-                regras_rotas,
-                uf=uf,
-                cidade=cidade,
-                destino=destino,
-            )
-            if (
-                _normalizar_rota(rota_atualizada) not in {"SEM ROTA", "ROTA AMBIGUA"}
-                and triagem_atualizada
-            ):
-                _log_performance_emissao(
-                    log,
-                    f"Triagem antiga '{triagem_palete}' não consta mais na base de "
-                    f"rotas; pedido {linha.get('ShipmentId', '')} atualizado para "
-                    f"'{triagem_atualizada}' pela cidade/destino.",
-                )
-                rota, triagem = rota_atualizada, triagem_atualizada
-        if (
-            not triagem_palete
-            and not triagem
-            and _normalizar_rota(rota) != "SEM ROTA"
-        ):
-            return "Rota ambígua", ""
-        return rota, triagem
-
-    resolvidos = resultado.apply(resolver, axis=1)
-    resultado["Rota"] = resolvidos.map(lambda item: item[0])
-    resultado["Triagem"] = resolvidos.map(lambda item: item[1])
     return resultado
 
 
@@ -442,17 +391,7 @@ def preparar_tabela_entrada_para_fila(
             log("Nenhum pedido confirmado foi preparado para a fila Entrada.")
         return preparada
 
-    try:
-        preparada = _adicionar_rota(preparada, log=log)
-    except (FileNotFoundError, OSError, ValueError) as erro_rota:
-        preparada["Rota"] = "Sem rota"
-        preparada["Triagem"] = ""
-        _log_performance_emissao(
-            log,
-            "A entrada foi mantida na fila, mas não foi possível resolver as rotas "
-            f"agora: {type(erro_rota).__name__}: {erro_rota}. "
-            "A configuração será reavaliada ao abrir a fila Entrada.",
-        )
+    preparada = _adicionar_colunas_unidade_manual(preparada, log=log)
     if log is not None:
         ctes_romaneio = {
             cte.strip()
@@ -464,76 +403,9 @@ def preparar_tabela_entrada_para_fila(
             f"Fila Entrada preparada: {len(preparada)} pedido(s), "
             f"{sum(len(str(valor).splitlines()) for valor in preparada['Etiquetas do pedido'])} "
             f"etiqueta(s) e {len(ctes_romaneio)} CTE(s) para romaneio, "
-            "agrupamento posterior por triagem."
+            "unidade selecionada manualmente na interface."
         )
     return preparada
-
-
-def _completar_rotas_por_rua_triagem(
-    tabela: pd.DataFrame,
-    *,
-    log: Callable[[str], None] | None = None,
-) -> pd.DataFrame:
-    """Completa a unidade somente dentro da mesma rua e triagem literal."""
-    resultado = tabela.copy()
-    if resultado.empty or "Rua" not in resultado or "Rota" not in resultado:
-        return resultado
-
-    rotas_sem_valor = {"", "SEM ROTA"}
-    rotas_nao_inferiveis = rotas_sem_valor | {"ROTA AMBIGUA"}
-    colunas_grupo = ["Rua"]
-    if "Triagem" in resultado:
-        colunas_grupo.append("Triagem")
-    grupos = resultado.groupby(colunas_grupo, sort=False, dropna=False).groups
-    for identificadores, indices in grupos.items():
-        if not isinstance(identificadores, tuple):
-            identificadores = (identificadores,)
-        rua = str(identificadores[0])
-        triagem = str(identificadores[1]) if len(identificadores) > 1 else ""
-        rotas_conhecidas: dict[str, str] = {}
-        for valor in resultado.loc[indices, "Rota"]:
-            rota = _normalizar_valor(valor)
-            chave = _normalizar_rota(rota)
-            if chave and chave not in rotas_nao_inferiveis:
-                rotas_conhecidas.setdefault(chave, rota)
-
-        faltantes = resultado.loc[indices, "Rota"].map(
-            lambda valor: _normalizar_rota(_normalizar_valor(valor))
-            in rotas_sem_valor
-        )
-        if len(rotas_conhecidas) == 1 and faltantes.any():
-            rota = next(iter(rotas_conhecidas.values()))
-            indices_faltantes = resultado.loc[indices].index[faltantes]
-            resultado.loc[indices_faltantes, "Rota"] = rota
-            _log_performance_emissao(
-                log,
-                f"{rua} / {triagem or 'sem triagem'}: unidade '{rota}' aplicada a "
-                f"{len(indices_faltantes)} pedido(s) sem rota, usando os "
-                "pedidos da mesma rua e triagem.",
-            )
-        elif len(rotas_conhecidas) > 1 and faltantes.any():
-            _log_performance_emissao(
-                log,
-                f"{rua} / {triagem or 'sem triagem'} tem mais de uma unidade "
-                "conhecida; "
-                f"{int(faltantes.sum())} pedido(s) sem rota não foram inferidos. "
-                "Unidades encontradas: "
-                + ", ".join(rotas_conhecidas.values()),
-            )
-
-    return resultado
-
-
-def recalcular_rotas_fila_emissao(
-    tabela: pd.DataFrame,
-    *,
-    log: Callable[[str], None] | None = None,
-) -> pd.DataFrame:
-    """Resolve novamente rota e triagem usando a versão atual do JSON de rotas."""
-    if tabela.empty:
-        return tabela.copy()
-    resultado = _adicionar_rota(tabela, log=log)
-    return _completar_rotas_por_rua_triagem(resultado, log=log)
 
 
 def _localizar_coluna_normalizada(
@@ -1249,8 +1121,7 @@ def montar_fila_emissao(
                 )
 
     tabela_completa = pd.DataFrame(linhas)
-    tabela_completa = _adicionar_rota(tabela_completa)
-    tabela_completa = _completar_rotas_por_rua_triagem(tabela_completa, log=log)
+    tabela_completa = _adicionar_colunas_unidade_manual(tabela_completa)
     status_alvo_boleano = tabela_completa["Status"].map(
         lambda valor: _normalizar_cabecalho(valor) == status_alvo
     )

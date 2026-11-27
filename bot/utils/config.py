@@ -162,8 +162,6 @@ ARQUIVO_PEDIDOS_COM_TICKET = (
 DADOS_ORDENS = PASTA_DADOS / "gerar_ordens_de_coleta"
 ARQUIVO_BASE_CNPJS = DADOS_ORDENS / "base_cnpjs.json"
 ARQUIVO_EMAILS_UNIDADES = DADOS_ORDENS / "emails_unidades.json"
-ARQUIVO_ROTAS_ROMANEIOS = PASTA_DADOS / "gerar_romaneios" / "rotas.json"
-ARQUIVO_REGRAS_ROTAS_EMISSAO = ARQUIVO_ROTAS_ROMANEIOS
 ARQUIVO_UNIDADES_FRACTION = (
     PASTA_DADOS / "gerar_romaneios" / "unidades.json"
 )
