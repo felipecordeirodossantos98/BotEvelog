@@ -67,6 +67,9 @@ def _caminho_configuravel(
 # -----------------------------------------------------------------------------
 
 URL_FRACTION = _env("URL_FRACTION")
+URL_PORTAL_DO_FRANQUEADO = _env("URL_PORTAL_DO_FRANQUEADO")
+PORTAL_DO_FRANQUEADO_USER = _env("PORTAL_DO_FRANQUEADO_USER")
+PORTAL_DO_FRANQUEADO_PASSWORD = _env("PORTAL_DO_FRANQUEADO_PASSWORD")
 URL_DRIVE = _env("URL_DRIVE")
 FRACTION_USER = _env("FRACTION_USER")
 FRACTION_PASSWORD = _env("FRACTION_PASSWORD")
