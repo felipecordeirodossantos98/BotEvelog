@@ -7,7 +7,7 @@ import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 from typing import Callable
 
 import pandas as pd
@@ -99,6 +99,39 @@ Att, Dalila Santos"""
 PRAZO_VERIFICACAO_TICKET_ABERTO_MS = 60_000
 PRAZO_VERIFICACAO_STATUS_REMESSA_MS = 2_000
 PRAZO_CONSULTA_PAINEL_CHAMADOS_S = 30
+TEXTO_LIMITE_SOLICITACOES_ANONIMAS = (
+    "O número de novas solicitações anônimas permitidas por hora foi excedido. "
+    "Tente novamente mais tarde."
+)
+EVENTO_LIMITE_SOLICITACOES = Event()
+
+
+class LimiteSolicitacoesAnonimasError(RuntimeError):
+    """Interrompe todos os workers quando o Portal atinge a cota horária."""
+
+
+def _verificar_limite_solicitacoes(page) -> None:
+    """Procura o aviso em todas as páginas abertas na sessão do navegador."""
+    if EVENTO_LIMITE_SOLICITACOES.is_set():
+        raise LimiteSolicitacoesAnonimasError(
+            TEXTO_LIMITE_SOLICITACOES_ANONIMAS
+        )
+
+    try:
+        paginas = page.context.pages
+    except Exception:
+        paginas = [page]
+
+    for pagina in paginas:
+        try:
+            texto = pagina.locator("body").inner_text(timeout=750)
+        except Exception:
+            continue
+        if _normalizar(TEXTO_LIMITE_SOLICITACOES_ANONIMAS) in _normalizar(texto):
+            EVENTO_LIMITE_SOLICITACOES.set()
+            raise LimiteSolicitacoesAnonimasError(
+                TEXTO_LIMITE_SOLICITACOES_ANONIMAS
+            )
 
 
 class RegistroLocalTicketsBusca:
@@ -528,6 +561,7 @@ def _aguardar_elemento_unico(locator, descricao: str, timeout: int = 60_000):
 
 def _clicar_fora_do_campo(page, descricao: str, log: Callable[[str], None]) -> None:
     """Tira o foco do campo para o Portal processar o valor preenchido."""
+    _verificar_limite_solicitacoes(page)
     titulo_formulario = page.get_by_role(
         "heading",
         name="Enviar uma solicitação",
@@ -710,6 +744,7 @@ def _verificar_solicitacao_aberta(
     prazo_final = time.monotonic() + timeout_ms / 1000
 
     while True:
+        _verificar_limite_solicitacoes(page)
         try:
             if mensagem_remessa.count() == 1 and mensagem_remessa.is_visible():
                 texto_remessa = mensagem_remessa.inner_text(timeout=1_000).strip()
@@ -840,6 +875,7 @@ def _preencher_solicitacao(
     log: Callable[[str], None],
     registro: RegistroLocalTicketsBusca,
 ) -> dict[str, object]:
+    _verificar_limite_solicitacoes(page)
     cte = str(linha["Código CTE"]).strip()
     uf = str(linha["UF"]).strip()
     destino = str(linha["Destino"]).strip()
@@ -943,6 +979,8 @@ def _preencher_solicitacao(
     if existente:
         return existente
 
+    _verificar_limite_solicitacoes(page)
+
     _preencher_editor_solicitacao(page, TEXTO_SOLICITACAO, log)
     _clicar_fora_do_campo(page, "descrição da solicitação", log)
 
@@ -986,6 +1024,7 @@ def _preencher_solicitacao(
 
     botao_enviar = page.get_by_role("button", name="Enviar", exact=True)
     _aguardar_elemento_unico(botao_enviar, "botão Enviar")
+    _verificar_limite_solicitacoes(page)
     if not botao_enviar.is_enabled():
         resultado = {
             "Destino usado no Portal": destino_portal,
@@ -1110,7 +1149,7 @@ def _abrir_sessao_portal(playwright, numero_sessao: int, log):
         )
         campo_email = page.get_by_role("textbox", name="E-mail", exact=True)
         _aguardar_elemento_unico(campo_email, "campo E-mail")
-    campo_email.fill(PORTAL_DO_FRANQUEADO_USER, timeout=60_000)
+        campo_email.fill(PORTAL_DO_FRANQUEADO_USER, timeout=60_000)
         campo_senha = page.get_by_role("textbox", name="Senha", exact=True)
         _aguardar_elemento_unico(campo_senha, "campo Senha")
         campo_senha.fill(PORTAL_DO_FRANQUEADO_PASSWORD, timeout=60_000)
@@ -1488,6 +1527,23 @@ def _processar_lote_portal(
 
         try:
             for posicao, (indice, linha) in enumerate(lote, start=1):
+                if EVENTO_LIMITE_SOLICITACOES.is_set():
+                    mensagem = (
+                        "Interrompido: limite de novas solicitações anônimas excedido"
+                    )
+                    for indice_pendente, _linha_pendente in lote[posicao - 1 :]:
+                        resultados.append(
+                            (
+                                indice_pendente,
+                                {
+                                    "Resultado do ticket": mensagem,
+                                    "Resultado do preenchimento": mensagem,
+                                    "Observação Fraction": "Não executada: limite do Portal",
+                                },
+                            )
+                        )
+                        progresso()
+                    break
                 cte = str(linha["Código CTE"]).strip()
                 log(
                     f"[Portal sessão {numero_sessao} {posicao}/{len(lote)}] "
@@ -1502,6 +1558,37 @@ def _processar_lote_portal(
                         log,
                         registro,
                     )
+                except LimiteSolicitacoesAnonimasError as erro:
+                    EVENTO_LIMITE_SOLICITACOES.set()
+                    mensagem = f"Interrompido: {erro}"
+                    resultados.append(
+                        (
+                            indice,
+                            {
+                                "Resultado do ticket": mensagem,
+                                "Resultado do preenchimento": mensagem,
+                                "Observação Fraction": "Não executada: limite do Portal",
+                            },
+                        )
+                    )
+                    progresso()
+                    for indice_pendente, _linha_pendente in lote[posicao:]:
+                        resultados.append(
+                            (
+                                indice_pendente,
+                                {
+                                    "Resultado do ticket": mensagem,
+                                    "Resultado do preenchimento": mensagem,
+                                    "Observação Fraction": "Não executada: limite do Portal",
+                                },
+                            )
+                        )
+                        progresso()
+                    log(
+                        f"[Portal sessão {numero_sessao}] {mensagem}; "
+                        "interrompendo esta sessão."
+                    )
+                    break
                 except Exception as erro:
                     destino_portal = str(
                         linha.get("Destino usado no Portal")
@@ -1518,6 +1605,8 @@ def _processar_lote_portal(
                             log,
                             timeout_ms=1_000,
                         )
+                    except LimiteSolicitacoesAnonimasError:
+                        raise
                     except Exception:
                         resultado_existente = None
 
@@ -1546,8 +1635,9 @@ def _processar_lote_portal(
                 resultados.append((indice, resultado))
                 progresso()
 
-                if posicao < len(lote):
+                if posicao < len(lote) and not EVENTO_LIMITE_SOLICITACOES.is_set():
                     try:
+                        _verificar_limite_solicitacoes(page)
                         _abrir_proxima_solicitacao(
                             page,
                             formulario_atual_reutilizavel=(
@@ -1557,12 +1647,25 @@ def _processar_lote_portal(
                             log=log,
                         )
                     except Exception as erro:
-                        mensagem = (
-                            "Não processado: formulário seguinte indisponível"
-                        )
+                        if EVENTO_LIMITE_SOLICITACOES.is_set() or isinstance(
+                            erro, LimiteSolicitacoesAnonimasError
+                        ):
+                            EVENTO_LIMITE_SOLICITACOES.set()
+                            mensagem = (
+                                "Interrompido: limite de novas solicitações "
+                                "anônimas excedido"
+                            )
+                        else:
+                            mensagem = (
+                                "Não processado: formulário seguinte indisponível"
+                            )
                         log(
-                            f"[Portal sessão {numero_sessao}] Não consegui "
-                            f"abrir o próximo formulário: {erro}"
+                            f"[Portal sessão {numero_sessao}] "
+                            + (
+                                f"{mensagem}: {erro}"
+                                if EVENTO_LIMITE_SOLICITACOES.is_set()
+                                else f"Não consegui abrir o próximo formulário: {erro}"
+                            )
                         )
                         for indice_pendente, _linha_pendente in lote[posicao:]:
                             resultados.append(
@@ -1571,6 +1674,11 @@ def _processar_lote_portal(
                                     {
                                         "Resultado do ticket": mensagem,
                                         "Resultado do preenchimento": mensagem,
+                                        "Observação Fraction": (
+                                            "Não executada: limite do Portal"
+                                            if EVENTO_LIMITE_SOLICITACOES.is_set()
+                                            else "Pendente"
+                                        ),
                                     },
                                 )
                             )
@@ -1759,6 +1867,7 @@ def executar_automacao(
     atualizar_progresso: Callable[[str, int, int], None] | None = None,
 ) -> tuple[pd.DataFrame, Path]:
     """Consulta tickets existentes, abre os ausentes e registra Busca no Fraction."""
+    EVENTO_LIMITE_SOLICITACOES.clear()
     if df_entrada.empty:
         raise ValueError("A planilha não contém linhas para processar.")
 
@@ -1975,6 +2084,13 @@ def executar_automacao(
                     for coluna, valor in resultado.items():
                         tabela.loc[indice, coluna] = valor
                 _salvar_relatorio_resultados(tabela, caminho_relatorio)
+
+    if EVENTO_LIMITE_SOLICITACOES.is_set():
+        log(
+            "Limite horário de novas solicitações anônimas atingido no Portal. "
+            "Nenhum novo ticket será aberto; vou registrar no Fraction os tickets "
+            "confirmados antes da interrupção."
+        )
 
     fila_fraction = [
         (cte, ticket_id)
