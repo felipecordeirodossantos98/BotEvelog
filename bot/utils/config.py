@@ -96,6 +96,10 @@ FRACTION_SESSOES_SIMULTANEAS = max(
     1,
     _env_int("FRACTION_SESSOES_SIMULTANEAS", 10),
 )
+ABERTURA_TICKETS_BUSCA_SESSOES_SIMULTANEAS = max(
+    1,
+    _env_int("ABERTURA_TICKETS_BUSCA_SESSOES_SIMULTANEAS", 5),
+)
 
 
 # -----------------------------------------------------------------------------
@@ -114,6 +118,15 @@ RESULTADOS_ORDENS_EQUIPAMENTOS = PASTA_RESULTADOS / "ordens_de_coleta_equipament
 # Alias legado: a automação de ordens existente usa RESULTADOS_ORDENS.
 RESULTADOS_ORDENS = RESULTADOS_ORDENS_MALOTES
 RESULTADOS_TICKETS_ZENDESK = PASTA_RESULTADOS / "tickets_zendesk"
+RESULTADOS_TICKETS_BUSCA = PASTA_RESULTADOS / "abertura_tickets_busca"
+LOGS_TICKETS_BUSCA = PASTA_LOGS / "abertura_tickets_busca"
+ESTADO_TICKETS_BUSCA = PASTA_ESTADO / "abertura_tickets_busca"
+ARQUIVO_REGISTRO_TICKETS_BUSCA = (
+    ESTADO_TICKETS_BUSCA / "tickets_busca.txt"
+)
+ARQUIVO_REGISTRO_OBSERVACOES_TICKETS_BUSCA = (
+    ESTADO_TICKETS_BUSCA / "observacoes_fraction.txt"
+)
 RESULTADOS_PERFORMANCE = PASTA_RESULTADOS / "relatorios_performance"
 RESULTADOS_TDES = PASTA_RESULTADOS / "tdes"
 RESULTADOS_ENTRADA_PEDIDOS = PASTA_RESULTADOS / "entrada_pedidos"
@@ -194,6 +207,14 @@ VARIAVEIS_POR_FLUXO: dict[str, tuple[str, ...]] = {
         "URL_ZENDESK",
         "ZENDESK_USER",
         "ZENDESK_PASSWORD",
+    ),
+    "abertura_tickets_busca": (
+        "URL_PORTAL_DO_FRANQUEADO",
+        "PORTAL_DO_FRANQUEADO_USER",
+        "PORTAL_DO_FRANQUEADO_PASSWORD",
+        "URL_FRACTION",
+        "FRACTION_USER",
+        "FRACTION_PASSWORD",
     ),
     "baixar_danfes": (
         "URL_FRACTION",

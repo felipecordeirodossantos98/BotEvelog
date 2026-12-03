@@ -757,6 +757,7 @@ def preencher_observacao_fraction(
     page: Page,
     codigo: str,
     log: Callable[[str], None],
+    texto_observacao: str = "REMETENTE ACIONADO.",
 ) -> None:
     """
     Mantém o comportamento atual do fluxo Zendesk.
@@ -791,9 +792,7 @@ def preencher_observacao_fraction(
         timeout=30_000,
     )
 
-    campo.fill(
-        "REMETENTE ACIONADO."
-    )
+    campo.fill(texto_observacao)
 
     botao_salvar = page.get_by_role(
         "button",
@@ -811,7 +810,7 @@ def preencher_observacao_fraction(
 
     log(
         f"Código {codigo}: observação "
-        "REMETENTE ACIONADO. salva."
+        f"{texto_observacao} salva."
     )
 
 def capturar_descricoes_tde_fraction(

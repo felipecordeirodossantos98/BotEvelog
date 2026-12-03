@@ -29,6 +29,9 @@ from elementos_visuais.visual_gerar_ordens_de_coleta_equipamentos import (
 from elementos_visuais.visual_gerar_tickets_zendesk import (
     renderizar_gerar_tickets_zendesk,
 )
+from elementos_visuais.visual_abertura_tickets_busca import (
+    renderizar_abertura_tickets_busca,
+)
 from elementos_visuais.visual_mega_cartela_lsm import (
     renderizar_mega_cartela_lsm,
 )
@@ -36,7 +39,7 @@ from elementos_visuais.visual_gerar_romaneios import (
     renderizar_gerar_romaneios,
 )
 
-from utils.arquivos import identificar_fluxo_automacao_sac
+from utils.arquivos import identificar_fluxo_automacao_sac, ler_cabecalho_excel
 from utils.interface import (
     LARGURA_UPLOAD,
     error,
@@ -72,6 +75,7 @@ st.set_page_config(
 RENDERIZADORES = {
     "gerar_ordens_de_coleta": renderizar_gerar_ordens_de_coleta,
     "gerar_tickets_zendesk": renderizar_gerar_tickets_zendesk,
+    "abertura_tickets_busca": renderizar_abertura_tickets_busca,
     "baixar_danfes": renderizar_baixar_danfes,
     "buscar_tdes": renderizar_buscar_tdes,
     "baixar_relatorios_performance": renderizar_baixar_relatorios_performance,
@@ -111,6 +115,32 @@ def renderizar_automacao_sac(arquivos) -> None:
         return
 
     arquivo = arquivos[0]
+
+    try:
+        colunas_linha_2 = ler_cabecalho_excel(
+            arquivo,
+            linha_cabecalho=1,
+        )
+    except Exception as erro_identificacao:
+        error(
+            "Não foi possível ler o cabeçalho da planilha: "
+            f"{erro_identificacao}"
+        )
+        return
+
+    if colunas_linha_2 and colunas_linha_2[0] == "CODIGO":
+        fluxos_compativeis = {
+            "Gerar tickets Zendesk": "gerar_tickets_zendesk",
+            "Abertura de tickets de Busca": "abertura_tickets_busca",
+        }
+        selecao = st.radio(
+            "Selecione o fluxo desta planilha",
+            options=list(fluxos_compativeis),
+            horizontal=True,
+            key="fluxo_sac_codigo_linha_2",
+        )
+        RENDERIZADORES[fluxos_compativeis[selecao]](arquivo)
+        return
 
     try:
         fluxo = identificar_fluxo_automacao_sac(arquivo)
