@@ -35,7 +35,7 @@ def _inicializar_estado() -> None:
             st.session_state[chave] = valor
 
 
-def _worker(df, estado: dict, log_execucao) -> None:
+def _worker(df, estado: dict, log_execucao, cliente: str) -> None:
     def log(mensagem: str) -> None:
         log_execucao(mensagem)
 
@@ -49,6 +49,7 @@ def _worker(df, estado: dict, log_execucao) -> None:
             df,
             log,
             atualizar_progresso=progresso,
+            cliente=cliente,
         )
         estado["resultado"] = resultado
         estado["caminho"] = str(caminho)
@@ -143,6 +144,11 @@ def renderizar_abertura_tickets_busca(arquivo) -> None:
         error(erro_arquivo)
 
     df = st.session_state.get(SESSION_KEYS["df"])
+    cliente = st.selectbox(
+        "Cliente",
+        options=["Decathlon", "Tramontina"],
+        key="visual_abertura_tickets_busca_cliente",
+    )
 
     thread = st.session_state.get(SESSION_KEYS["thread"])
     rodando = thread is not None and thread.is_alive()
@@ -170,7 +176,7 @@ def renderizar_abertura_tickets_busca(arquivo) -> None:
         log_execucao("Execução iniciada pela interface.")
         thread = threading.Thread(
             target=_worker,
-            args=(df.copy(), estado, log_execucao),
+            args=(df.copy(), estado, log_execucao, cliente),
             daemon=True,
         )
         st.session_state[SESSION_KEYS["estado"]] = estado

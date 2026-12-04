@@ -87,7 +87,8 @@ OPCOES_REGIAO_POR_UF = {
     "SE": "Sergipe - SE",
     "TO": "Tocantins - TO",
 }
-TEXTO_SOLICITACAO = """Boa tarde !
+TEXTOS_SOLICITACAO_POR_CLIENTE = {
+    "Decathlon": """Boa tarde !
 
 Por favor abrir busca do pedido,
 
@@ -96,7 +97,15 @@ CLIENTE DECATHLON E-COMMERCE
 
 Observação: Se não obtivermos retorno dentro do prazo informado de 5 dias, estaremos seguindo com extravio devido falta de cumprimento do prazo estabelecido .
 
-Att, Dalila Santos"""
+Att, Dalila Santos""",
+    "Tramontina": """Prezados, bom dia!
+
+Por gentileza, solicitamos que deem continuidade ao processo de buscas, pois a remessa está sem atualização no sistema.
+
+Agradeço pelo apoio e fico no aguardo de um retorno.
+
+Atenciosamente,""",
+}
 PRAZO_VERIFICACAO_TICKET_ABERTO_MS = 60_000
 PRAZO_VERIFICACAO_STATUS_REMESSA_MS = 2_000
 PRAZO_CONSULTA_PAINEL_CHAMADOS_S = 30
@@ -902,6 +911,7 @@ def _preencher_solicitacao(
     numero: int,
     log: Callable[[str], None],
     registro: RegistroLocalTicketsBusca,
+    cliente: str = "Decathlon",
 ) -> dict[str, object]:
     _verificar_limite_solicitacoes(page)
     cte = str(linha["Código CTE"]).strip()
@@ -973,13 +983,19 @@ def _preencher_solicitacao(
         "textbox", name="Insira a descrição do produto", exact=True
     )
     _aguardar_elemento_unico(campo_descricao, "descrição do produto")
-    campo_descricao.fill("ITENS ESPORTIVOS", timeout=60_000)
+    campo_descricao.fill(
+        "Diversos" if cliente == "Tramontina" else "ITENS ESPORTIVOS",
+        timeout=60_000,
+    )
     _clicar_fora_do_campo(page, "descrição do produto", log)
     campo_medidas = page.get_by_role(
         "textbox", name="Insira as medidas do produto", exact=True
     )
     _aguardar_elemento_unico(campo_medidas, "medidas do produto")
-    campo_medidas.fill("Diversos tamanhos", timeout=60_000)
+    campo_medidas.fill(
+        "Diversos" if cliente == "Tramontina" else "Diversos tamanhos",
+        timeout=60_000,
+    )
     _clicar_fora_do_campo(page, "medidas do produto", log)
     campo_volume = page.get_by_role(
         "textbox", name="Insira quantidade de volumes", exact=False
@@ -1009,7 +1025,11 @@ def _preencher_solicitacao(
 
     _verificar_limite_solicitacoes(page)
 
-    _preencher_editor_solicitacao(page, TEXTO_SOLICITACAO, log)
+    _preencher_editor_solicitacao(
+        page,
+        TEXTOS_SOLICITACAO_POR_CLIENTE[cliente],
+        log,
+    )
     _clicar_fora_do_campo(page, "descrição da solicitação", log)
 
     # Aguarda a resposta assíncrona do Portal somente depois de preencher o
@@ -1514,6 +1534,7 @@ def _processar_lote_portal(
     registro: RegistroLocalTicketsBusca,
     log: Callable[[str], None],
     progresso: Callable[[], None],
+    cliente: str = "Decathlon",
 ) -> list[tuple[object, dict[str, object]]]:
     """Processa um lote em navegador próprio para esta thread."""
     resultados: list[tuple[object, dict[str, object]]] = []
@@ -1585,6 +1606,7 @@ def _processar_lote_portal(
                         indice + 2,
                         log,
                         registro,
+                        cliente,
                     )
                 except LimiteSolicitacoesAnonimasError as erro:
                     EVENTO_LIMITE_SOLICITACOES.set()
@@ -1893,9 +1915,12 @@ def executar_automacao(
     df_entrada: pd.DataFrame,
     log: Callable[[str], None],
     atualizar_progresso: Callable[[str, int, int], None] | None = None,
+    cliente: str = "Decathlon",
 ) -> tuple[pd.DataFrame, Path]:
     """Consulta tickets existentes, abre os ausentes e registra Busca no Fraction."""
     EVENTO_LIMITE_SOLICITACOES.clear()
+    if cliente not in TEXTOS_SOLICITACAO_POR_CLIENTE:
+        raise ValueError(f"Cliente não suportado: {cliente}")
     if df_entrada.empty:
         raise ValueError("A planilha não contém linhas para processar.")
 
@@ -2086,6 +2111,7 @@ def executar_automacao(
                     registro,
                     log,
                     avancar_progresso_portal,
+                    cliente,
                 ): lote
                 for indice, lote in enumerate(lotes_portal)
             }
