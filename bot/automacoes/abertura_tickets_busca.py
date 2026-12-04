@@ -53,6 +53,7 @@ LIMITES_DIAS_POR_UF = {
 # Use None quando o status não depender de substatus. Para exigir um ou mais
 # valores da coluna Descrição, informe-os no conjunto desse status.
 REGRAS_ELEGIBILIDADE_STATUS: dict[str, set[str] | None] = {
+    "ENTRADA": None,
     "TRANSFERENCIA": None,
     "TRANSFERIDO PARA UNIDADE": None,
     "CUSTODIA": {"NAO ENTROU NA UNIDADE"},
@@ -373,6 +374,13 @@ def carregar_planilha_abertura_busca(arquivo) -> pd.DataFrame:
         "Dt Evento": ("DT EVENTO",),
         "ShipmentId": ("SHIPMENTID", "SHIPMENT ID"),
         "Descricao": ("DESCRICAO",),
+        "Nota Fiscal": ("NOTA FISCAL", "NF"),
+        "Pedido": ("PEDIDO",),
+        "Unidade Atual": (
+            "UNIDADE ATUAL",
+            "HIST. ULTIMO PONTO",
+            "HIST ULTIMO PONTO",
+        ),
     }
     colunas_encontradas = {
         nome_padrao: next(
@@ -421,6 +429,14 @@ def carregar_planilha_abertura_busca(arquivo) -> pd.DataFrame:
     tabela = tabela.loc[
         tabela["Código CTE"].astype(str).str.strip().ne("")
     ].reset_index(drop=True)
+    for coluna_opcional in (
+        "Nota Fiscal",
+        "Pedido",
+        "Cidade",
+        "Unidade Atual",
+    ):
+        if coluna_opcional not in tabela:
+            tabela[coluna_opcional] = ""
     return tabela
 
 
@@ -493,15 +509,24 @@ def _preparar_fila_elegivel(
     fila["Observação Fraction"] = fila["Elegível"].map(
         {True: "Aguardando ticket", False: "Não aplicável"}
     )
-    ordem_status = {"TRANSFERENCIA": 0, "TRANSFERIDO PARA UNIDADE": 1}
-    fila["_ordem_status"] = fila["Status normalizado"].map(ordem_status).fillna(9)
+    # Prioriza a gravidade pelo número de dias além do limite definido para
+    # a UF. Em caso de empate, vem primeiro o pedido sem movimentação há mais
+    # tempo e, depois, o evento com horário mais antigo.
+    fila["_dias_alem_limite"] = (
+        fila["Dias sem movimentação"] - fila["Limite UF (dias)"]
+    )
     fila = fila.sort_values(
-        ["Elegível", "_ordem_status", "Dias sem movimentação"],
-        ascending=[False, True, False],
+        [
+            "Elegível",
+            "_dias_alem_limite",
+            "Dias sem movimentação",
+            "Dt Evento normalizada",
+        ],
+        ascending=[False, False, False, True],
         na_position="last",
         kind="stable",
     )
-    return fila.drop(columns="_ordem_status")
+    return fila.drop(columns="_dias_alem_limite")
 
 
 def _salvar_relatorio_resultados(
@@ -523,10 +548,13 @@ def _salvar_relatorio_resultados(
         coluna
         for coluna in (
             "Código CTE",
+            "Nota Fiscal",
+            "Pedido",
             "Status",
             "UF",
             "Cidade",
             "Destino",
+            "Unidade Atual",
             "Volume",
             "Dt Evento",
             "Dias sem movimentação",

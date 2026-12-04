@@ -133,12 +133,55 @@ def renderizar_automacao_sac(arquivos) -> None:
             "Gerar tickets Zendesk": "gerar_tickets_zendesk",
             "Abertura de tickets de Busca": "abertura_tickets_busca",
         }
+        colunas = set(colunas_linha_2)
+        assinaturas_fluxo = {
+            "gerar_tickets_zendesk": {"CODIGO", "PEDIDO", "STATUS", "DESCRICAO"},
+            "abertura_tickets_busca": {
+                "CODIGO", "UF", "DESTINO", "VOLUME", "STATUS", "DT EVENTO"
+            },
+        }
+        fluxos_identificados = {
+            fluxo
+            for fluxo, obrigatorias in assinaturas_fluxo.items()
+            if obrigatorias.issubset(colunas)
+        }
         selecao = st.radio(
             "Selecione o fluxo desta planilha",
             options=list(fluxos_compativeis),
             horizontal=True,
             key="fluxo_sac_codigo_linha_2",
         )
+
+        fluxo_selecionado = fluxos_compativeis[selecao]
+        if fluxos_identificados and fluxo_selecionado not in fluxos_identificados:
+            nomes_identificados = [
+                nome
+                for nome, fluxo in fluxos_compativeis.items()
+                if fluxo in fluxos_identificados
+            ]
+            warning(
+                "As colunas desta planilha correspondem a: "
+                + " / ".join(nomes_identificados)
+                + ". Altere o fluxo selecionado antes de continuar."
+            )
+            return
+
+        if not fluxos_identificados:
+            warning(
+                "Não consegui confirmar o tipo da planilha pelas colunas. "
+                "Confira se ela contém os campos obrigatórios do fluxo escolhido."
+            )
+            return
+
+        st.info(f"Verificação da planilha: estrutura compatível com **{selecao}**.")
+        identidade_arquivo = f"{arquivo.name}_{arquivo.size}_{fluxo_selecionado}"
+        confirmado = st.checkbox(
+            f"Confirmo que esta planilha deve seguir pelo fluxo **{selecao}**.",
+            key=f"confirmar_fluxo_sac_{identidade_arquivo}",
+        )
+        if not confirmado:
+            return
+
         RENDERIZADORES[fluxos_compativeis[selecao]](arquivo)
         return
 

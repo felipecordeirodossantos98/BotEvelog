@@ -363,7 +363,13 @@ def _finalizar_extracao(
         )
         caminho_unificado = pasta_execucao / nome_unificado
         log(f"Unificando {len(arquivos_bases)} base(s) exportada(s).")
-        unificar_bases(arquivos_bases, caminho_unificado, modo_data=modo_data)
+        unificar_bases(
+            arquivos_bases,
+            caminho_unificado,
+            modo_data=modo_data,
+            base_preparada=base_preparada,
+            log=log,
+        )
         log(f"Arquivo unificado salvo em: {caminho_unificado}")
 
     arquivo_erros = None
@@ -391,7 +397,14 @@ def _finalizar_extracao(
     }
 
 
-def unificar_bases(arquivos, caminho_saida, modo_data=False):
+def unificar_bases(
+    arquivos,
+    caminho_saida,
+    modo_data=False,
+    *,
+    base_preparada=None,
+    log=lambda mensagem: None,
+):
     """
     Os arquivos do Fraction possuem cabeçalho na linha 2.
 
@@ -463,6 +476,86 @@ def unificar_bases(arquivos, caminho_saida, modo_data=False):
             inplace=True,
             ignore_index=True,
         )
+
+    # A abertura de tickets precisa do volume informado na planilha usada
+    # para iniciar a extração. Cruza pelo mesmo código consultado no Fraction.
+    coluna_codigo_resultado = next(
+        (
+            coluna
+            for nome in ("Código", "Código CTE", "CTE", "Remessa")
+            if (coluna := localizar_coluna(final, nome)) is not None
+        ),
+        None,
+    )
+    coluna_volume_entrada = (
+        localizar_coluna(base_preparada, "VOLUME")
+        if base_preparada is not None
+        else None
+    )
+
+    if coluna_codigo_resultado is None:
+        raise ValueError(
+            "Não encontrei a coluna de código na base unificada para associar os volumes."
+        )
+
+    if coluna_volume_entrada is None:
+        if localizar_coluna(final, "Volume") is None:
+            final["Volume"] = ""
+        log(
+            "A planilha de entrada não tem coluna VOLUME; não foi possível "
+            "associar o volume de origem à base unificada."
+        )
+    else:
+        coluna_codigo_entrada = localizar_coluna(
+            base_preparada,
+            "__CODIGO_CONSULTA__",
+        )
+        if coluna_codigo_entrada is None:
+            raise ValueError(
+                "Não encontrei o código consultado na base de entrada para associar os volumes."
+            )
+
+        mapa_volumes: dict[str, object] = {}
+        codigos_ambiguos: set[str] = set()
+        base_volumes = base_preparada[
+            [coluna_codigo_entrada, coluna_volume_entrada]
+        ].copy()
+        base_volumes["__CHAVE__"] = base_volumes[coluna_codigo_entrada].map(
+            normalizar_codigo
+        )
+        for chave, grupo in base_volumes.loc[
+            base_volumes["__CHAVE__"].ne("")
+        ].groupby("__CHAVE__", sort=False):
+            valores = {
+                normalizar_codigo(valor)
+                for valor in grupo[coluna_volume_entrada]
+                if not pd.isna(valor) and str(valor).strip()
+            }
+            if len(valores) > 1:
+                codigos_ambiguos.add(chave)
+                continue
+            if valores:
+                mapa_volumes[chave] = next(iter(valores))
+
+        chaves_saida = final[coluna_codigo_resultado].map(normalizar_codigo)
+        final["Volume"] = chaves_saida.map(mapa_volumes).fillna("")
+        final.loc[chaves_saida.isin(codigos_ambiguos), "Volume"] = ""
+        volumes_preenchidos = int(final["Volume"].astype(str).str.strip().ne("").sum())
+        volumes_sem_correspondencia = len(final) - volumes_preenchidos
+        log(
+            f"Volume associado à base unificada: {volumes_preenchidos}/"
+            f"{len(final)} código(s)."
+        )
+        if volumes_sem_correspondencia:
+            log(
+                f"Aviso: {volumes_sem_correspondencia} código(s) ficaram sem volume "
+                "correspondente na planilha de entrada."
+            )
+        if codigos_ambiguos:
+            log(
+                f"Aviso: {len(codigos_ambiguos)} código(s) têm volumes diferentes "
+                "na entrada; o volume foi deixado vazio nesses casos."
+            )
 
     # Mantém a primeira linha em branco.
     # Cabeçalho na linha 2 e dados a partir da linha 3.
