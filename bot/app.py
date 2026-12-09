@@ -35,6 +35,10 @@ from elementos_visuais.visual_abertura_tickets_busca import (
 from elementos_visuais.visual_mega_cartela_lsm import (
     renderizar_mega_cartela_lsm,
 )
+from elementos_visuais.visual_execucao_automatica import (
+    iniciar_agendador_decathlon,
+    renderizar_execucao_automatica,
+)
 from elementos_visuais.visual_gerar_romaneios import (
     renderizar_gerar_romaneios,
 )
@@ -70,6 +74,9 @@ st.set_page_config(
     page_icon=str(PAGE_ICON),
     layout="wide",
 )
+
+# O agendador é independente da aba selecionada e fica ativo durante a vida do app.
+iniciar_agendador_decathlon()
 
 
 RENDERIZADORES = {
@@ -207,8 +214,12 @@ def renderizar_automacao_sac(arquivos) -> None:
 
 
 def renderizar_menu_automacoes_sac() -> None:
-    tab_importar, tab_mega_cartela = st.tabs(
-        ["Importar planilha", "Mega Cartela LSM"]
+    tab_importar, tab_mega_cartela, tab_execucao_automatica = st.tabs(
+        [
+            "Importar planilha",
+            "Mega Cartela LSM",
+            "Execução automática",
+        ]
     )
 
     with tab_importar:
@@ -224,6 +235,9 @@ def renderizar_menu_automacoes_sac() -> None:
 
     with tab_mega_cartela:
         renderizar_mega_cartela_lsm()
+
+    with tab_execucao_automatica:
+        renderizar_execucao_automatica()
 
 
 def renderizar_menu_automacoes_operacao() -> None:

@@ -3,7 +3,6 @@ from __future__ import annotations
 from collections import defaultdict, deque
 from copy import copy
 from datetime import date, datetime, timedelta
-from io import BytesIO
 from pathlib import Path
 import re
 import shutil
@@ -352,6 +351,9 @@ def _erro_xml_invalido(
         )
         or "not well-formed" in mensagem
         or "invalid token" in mensagem
+        or "entityref" in mensagem
+        or "entity reference" in mensagem
+        or "expecting ';'" in mensagem
     )
 
 
@@ -425,6 +427,7 @@ def _criar_copia_xlsx_sanitizada(
 
 def _abrir_mega_cartela_seguro(
     caminho_cartela: Path,
+    descricao: str = "A Mega Cartela",
     **kwargs,
 ):
     """
@@ -472,7 +475,7 @@ def _abrir_mega_cartela_seguro(
         )
 
         raise RuntimeError(
-            "A Mega Cartela possui um XML interno inválido "
+            f"{descricao} possui um XML interno inválido "
             "e não foi possível recuperá-lo automaticamente. "
             f"Detalhe: {erro_sanitizado}"
         ) from erro_sanitizado
@@ -3192,33 +3195,40 @@ def adicionar_aba_solicitacao(
         arquivo_importado.name
     )
 
-    dados_arquivo = (
-        arquivo_importado.getvalue()
-    )
+    dados_arquivo = arquivo_importado.getvalue()
+    PASTA_UPDATE_TEMP.mkdir(parents=True, exist_ok=True)
+    agora = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    caminho_upload = PASTA_UPDATE_TEMP / f".upload_mega_cartela_{agora}.xlsx"
+    caminho_upload.write_bytes(dados_arquivo)
 
-    # Somente valores calculados. Fórmulas do import não são transferidas.
-    workbook_origem = load_workbook(
-        BytesIO(
-            dados_arquivo
-        ),
-        data_only=True,
-    )
-
-    worksheet_origem = (
-        _localizar_aba_origem(
-            workbook_origem
+    workbook_origem = None
+    caminho_upload_sanitizado = None
+    workbook_destino = None
+    caminho_cartela_sanitizado = None
+    try:
+        # Somente valores calculados. Fórmulas do import não são transferidas.
+        workbook_origem, caminho_upload_sanitizado, _ = (
+            _abrir_mega_cartela_seguro(
+                caminho_upload,
+                descricao="A planilha importada",
+                data_only=True,
+            )
         )
-    )
+        worksheet_origem = _localizar_aba_origem(workbook_origem)
+        dados = _extrair_dados_origem(worksheet_origem)
+    finally:
+        if workbook_origem is not None:
+            workbook_origem.close()
+        _apagar_temporario_xlsx(caminho_upload_sanitizado)
+        _apagar_temporario_xlsx(caminho_upload)
 
-    dados = _extrair_dados_origem(
-        worksheet_origem
-    )
-
-    workbook_destino = load_workbook(
-        caminho_cartela
+    workbook_destino, caminho_cartela_sanitizado, _ = (
+        _abrir_mega_cartela_seguro(caminho_cartela)
     )
 
     if nome_aba in workbook_destino.sheetnames:
+        workbook_destino.close()
+        _apagar_temporario_xlsx(caminho_cartela_sanitizado)
         raise ValueError(
             f"A aba '{nome_aba}' já existe na Mega Cartela."
         )
@@ -3350,6 +3360,8 @@ def adicionar_aba_solicitacao(
         ) from erro
 
     finally:
+        workbook_destino.close()
+        _apagar_temporario_xlsx(caminho_cartela_sanitizado)
         if caminho_temporario.exists():
             caminho_temporario.unlink(
                 missing_ok=True

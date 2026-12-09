@@ -9,6 +9,7 @@ import subprocess
 import time
 import traceback
 import unicodedata
+import zipfile
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -1173,6 +1174,22 @@ MESES_PT_BR = {
 }
 
 
+def _campo_data_relatorio_descritivo_fraction(
+    page: Page,
+    *,
+    timeout: int = 30_000,
+):
+    """Localiza o calendário do relatório sem depender do ID gerado pelo JSF."""
+    campo_data = page.locator(
+        "input[type='text'][id$='_input']:visible"
+    ).first
+    campo_data.wait_for(
+        state="visible",
+        timeout=timeout,
+    )
+    return campo_data
+
+
 def abrir_relatorio_descritivo_correntista_fraction(
     page: Page,
     log: Callable[[str], None],
@@ -1211,11 +1228,41 @@ def abrir_relatorio_descritivo_correntista_fraction(
 
     folha_apoio.click()
 
-    page.locator(
-        "#j_idt357_content"
+    page.wait_for_load_state(
+        "domcontentloaded",
+        timeout=30_000,
+    )
+    correntista = page.locator(
+        "#j_idt369_content"
     ).get_by_text(
-        "Correntista"
-    ).click()
+        "Correntista",
+        exact=False,
+    ).first
+    try:
+        correntista.wait_for(
+            state="visible",
+            timeout=30_000,
+        )
+    except PlaywrightTimeoutError:
+        log(
+            "A tela da Folha de apoio abriu, mas Correntista não apareceu. "
+            "Recarregando a tela uma vez para recuperar a navegação..."
+        )
+        page.reload(
+            wait_until="domcontentloaded",
+            timeout=60_000,
+        )
+        correntista = page.locator(
+            "#j_idt369_content"
+        ).get_by_text(
+            "Correntista",
+            exact=False,
+        ).first
+        correntista.wait_for(
+            state="visible",
+            timeout=60_000,
+        )
+    correntista.click()
 
     page.get_by_text(
         "Relatório descritivo"
@@ -1257,10 +1304,8 @@ def abrir_relatorio_descritivo_correntista_fraction(
 
     link_correntista.click()
 
-    page.locator(
-        "#j_idt369_input"
-    ).wait_for(
-        state="visible",
+    _campo_data_relatorio_descritivo_fraction(
+        page,
         timeout=30_000,
     )
 
@@ -1395,9 +1440,10 @@ def _selecionar_dia_relatorio_descritivo_fraction(
     *,
     mes: int | None = None,
     ano: int | None = None,
-) -> None:
-    campo_data = page.locator(
-        "#j_idt369_input"
+) -> str | None:
+    campo_data = _campo_data_relatorio_descritivo_fraction(
+        page,
+        timeout=30_000,
     )
 
     campo_data.click()
@@ -1439,11 +1485,69 @@ def _selecionar_dia_relatorio_descritivo_fraction(
         timeout=30_000,
     )
 
-    link_dia.click()
+    dialog_messages: list[str] = []
+
+    def aceitar_dialogo(dialog) -> None:
+        dialog_messages.append(dialog.message or "")
+        dialog.accept()
+
+    chave_observador = "__fraction_folha_apoio_sem_dados"
+    page.evaluate(
+        """(key) => {
+            const frase = "Não existem dados da folha de apoio Correntista para";
+            const normalizar = (texto) => (texto || "").replace(/\\s+/g, " ").trim();
+            const estado = { mensagem: "", observer: null };
+            const verificar = () => {
+                if (estado.mensagem || !document.body) return;
+                const texto = normalizar(document.body.innerText);
+                const inicio = texto.indexOf(frase);
+                if (inicio >= 0) {
+                    estado.mensagem = texto.slice(inicio, inicio + 180);
+                }
+            };
+            verificar();
+            estado.observer = new MutationObserver(verificar);
+            estado.observer.observe(document.documentElement, {
+                childList: true, subtree: true, characterData: true
+            });
+            window[key] = estado;
+        }""",
+        chave_observador,
+    )
+    page.on("dialog", aceitar_dialogo)
+    try:
+        link_dia.click()
+        try:
+            page.wait_for_function(
+                """(key) => Boolean(window[key] && window[key].mensagem)""",
+                arg=chave_observador,
+                timeout=1_000,
+            )
+        except PlaywrightTimeoutError:
+            pass
+    finally:
+        page.remove_listener("dialog", aceitar_dialogo)
+
+    try:
+        mensagem_observada = page.evaluate(
+            """(key) => {
+                const estado = window[key];
+                if (!estado) return "";
+                if (estado.observer) estado.observer.disconnect();
+                delete window[key];
+                return estado.mensagem || "";
+            }""",
+            chave_observador,
+        )
+    except PlaywrightError:
+        mensagem_observada = ""
 
     log(
         f"Dia {dia} selecionado no relatório descritivo."
     )
+    if dialog_messages:
+        return dialog_messages[-1]
+    return mensagem_observada or None
 
 
 def baixar_periodo_relatorio_descritivo_fraction(
@@ -1456,7 +1560,7 @@ def baixar_periodo_relatorio_descritivo_fraction(
     mes: int,
     ano: int,
     log: Callable[[str], None],
-) -> Path:
+) -> Path | None:
     pasta_destino = Path(
         pasta_destino
     )
@@ -1466,7 +1570,7 @@ def baixar_periodo_relatorio_descritivo_fraction(
         exist_ok=True,
     )
 
-    _selecionar_dia_relatorio_descritivo_fraction(
+    mensagem_dialogo = _selecionar_dia_relatorio_descritivo_fraction(
         page,
         dia,
         log,
@@ -1474,14 +1578,49 @@ def baixar_periodo_relatorio_descritivo_fraction(
         ano=ano,
     )
 
+    data_selecionada = date(ano, mes, dia).strftime("%d/%m/%Y")
+    mensagem_sem_dados = mensagem_dialogo or ""
+    if "Não existem dados da folha de apoio Correntista para" not in mensagem_sem_dados:
+        aviso_sem_dados = page.get_by_text(
+            "Não existem dados da folha de apoio Correntista para",
+            exact=False,
+        ).first
+        try:
+            aviso_sem_dados.wait_for(
+                state="visible",
+                timeout=3_000,
+            )
+            mensagem_sem_dados = aviso_sem_dados.inner_text().strip()
+        except PlaywrightTimeoutError:
+            mensagem_sem_dados = ""
+
+    if (
+        "Não existem dados da folha de apoio Correntista para" in mensagem_sem_dados
+        and data_selecionada in mensagem_sem_dados
+    ):
+        log(
+            f"Período {inicio_periodo:02d} a {fim_periodo:02d}/"
+            f"{mes:02d}/{ano} sem dados no Fraction: {mensagem_sem_dados}. "
+            "Seguindo para o próximo período."
+        )
+        return None
+
     exportador = page.locator(
         "#id_exportar_excel"
     )
 
-    exportador.wait_for(
-        state="visible",
-        timeout=120_000,
-    )
+    try:
+        exportador.wait_for(
+            state="visible",
+            timeout=10_000,
+        )
+    except PlaywrightTimeoutError:
+        log(
+            f"Nenhum relatório foi disponibilizado para "
+            f"{inicio_periodo:02d} a {fim_periodo:02d}/"
+            f"{mes:02d}/{ano}; seguindo para o próximo período."
+        )
+        return None
 
     nome_arquivo = _nome_periodo_folha_apoio(
         inicio_periodo,
@@ -1494,17 +1633,31 @@ def baixar_periodo_relatorio_descritivo_fraction(
         pasta_destino
         / nome_arquivo
     )
+    caminho_temporario = caminho.with_name(
+        f"{caminho.stem}.download{caminho.suffix}"
+    )
 
-    with page.expect_download(
-        timeout=240_000
-    ) as download_info:
-        exportador.click()
+    try:
+        with page.expect_download(
+            timeout=30_000
+        ) as download_info:
+            exportador.click()
+    except PlaywrightTimeoutError:
+        log(
+            f"O Fraction não iniciou o download de {nome_arquivo}; "
+            "considerando o período sem dados e seguindo para o próximo."
+        )
+        return None
 
     download = download_info.value
 
-    download.save_as(
-        caminho
-    )
+    download.save_as(caminho_temporario)
+    if not _arquivo_excel_folha_apoio_valido(caminho_temporario):
+        caminho_temporario.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"O arquivo baixado para {nome_arquivo} não é um XLSX válido."
+        )
+    caminho_temporario.replace(caminho)
 
     log(
         "Relatório descritivo baixado: "
@@ -1512,6 +1665,90 @@ def baixar_periodo_relatorio_descritivo_fraction(
     )
 
     return caminho
+
+
+def _arquivo_excel_folha_apoio_valido(caminho: Path) -> bool:
+    """Confirma que o XLSX terminou de baixar e contém a estrutura básica."""
+    try:
+        with zipfile.ZipFile(caminho) as arquivo:
+            return (
+                arquivo.testzip() is None
+                and "[Content_Types].xml" in arquivo.namelist()
+                and "xl/workbook.xml" in arquivo.namelist()
+            )
+    except (OSError, zipfile.BadZipFile):
+        return False
+
+
+def _baixar_periodo_folha_apoio_com_retentativas(
+    page: Page,
+    pasta_destino: Path,
+    *,
+    dia: int,
+    inicio_periodo: int,
+    fim_periodo: int,
+    mes: int,
+    ano: int,
+    log: Callable[[str], None],
+    tentativas: int = 3,
+) -> Path | None:
+    caminho = pasta_destino / _nome_periodo_folha_apoio(
+        inicio_periodo, fim_periodo, mes, ano
+    )
+    if _arquivo_excel_folha_apoio_valido(caminho):
+        log(f"Relatório já baixado e validado; retomando: {caminho.name}")
+        return caminho
+    if caminho.exists():
+        log(f"Download anterior incompleto; será refeito: {caminho.name}")
+        caminho.unlink(missing_ok=True)
+
+    erro: Exception | None = None
+    for tentativa in range(1, tentativas + 1):
+        try:
+            if tentativa > 1:
+                log(
+                    f"Reabrindo o relatório para tentar novamente "
+                    f"{caminho.name} ({tentativa}/{tentativas})."
+                )
+                try:
+                    page.reload(wait_until="domcontentloaded", timeout=60_000)
+                except Exception as erro_reload:
+                    log(f"A atualização da página não concluiu: {erro_reload}")
+                abrir_relatorio_descritivo_correntista_fraction(page, log)
+
+            log(
+                f"Baixando {caminho.name} "
+                f"(tentativa {tentativa}/{tentativas})."
+            )
+            caminho_baixado = baixar_periodo_relatorio_descritivo_fraction(
+                page,
+                pasta_destino,
+                dia=dia,
+                inicio_periodo=inicio_periodo,
+                fim_periodo=fim_periodo,
+                mes=mes,
+                ano=ano,
+                log=log,
+            )
+            if caminho_baixado is None:
+                return None
+            return caminho_baixado
+        except Exception as exc:
+            erro = exc
+            temporario = caminho.with_name(
+                f"{caminho.stem}.download{caminho.suffix}"
+            )
+            temporario.unlink(missing_ok=True)
+            log(
+                f"Falha ao baixar {caminho.name} "
+                f"({tentativa}/{tentativas}): {type(exc).__name__}: {exc}"
+            )
+            if tentativa < tentativas:
+                time.sleep(1.5 * tentativa)
+
+    raise RuntimeError(
+        f"Não foi possível baixar {caminho.name} após {tentativas} tentativas: {erro}"
+    ) from erro
 
 
 def baixar_relatorios_descritivos_correntista_fraction(
@@ -1545,27 +1782,48 @@ def baixar_relatorios_descritivos_correntista_fraction(
             f"Mês inválido: {mes}."
         )
 
-    abrir_relatorio_descritivo_correntista_fraction(
-        page,
-        log,
-        codigo_correntista=codigo_correntista,
-        nome_correntista=nome_correntista,
-    )
+    erro_abertura: Exception | None = None
+    for tentativa_abertura in range(1, 4):
+        try:
+            abrir_relatorio_descritivo_correntista_fraction(
+                page,
+                log,
+                codigo_correntista=codigo_correntista,
+                nome_correntista=nome_correntista,
+            )
+            erro_abertura = None
+            break
+        except Exception as exc:
+            erro_abertura = exc
+            log(
+                "Não foi possível abrir o relatório descritivo "
+                f"({tentativa_abertura}/3): {type(exc).__name__}: {exc}"
+            )
+            if tentativa_abertura < 3:
+                try:
+                    page.reload(wait_until="domcontentloaded", timeout=60_000)
+                except Exception as erro_reload:
+                    log(f"A atualização da página não concluiu: {erro_reload}")
+                time.sleep(1.5 * tentativa_abertura)
+    if erro_abertura is not None:
+        raise RuntimeError(
+            f"Não foi possível abrir o relatório após 3 tentativas: {erro_abertura}"
+        ) from erro_abertura
 
     arquivos = []
 
-    arquivos.append(
-        baixar_periodo_relatorio_descritivo_fraction(
-            page,
-            pasta_destino,
-            dia=15,
-            inicio_periodo=1,
-            fim_periodo=15,
-            mes=mes,
-            ano=ano,
-            log=log,
-        )
+    arquivo = baixar_periodo_relatorio_descritivo_fraction(
+        page,
+        pasta_destino,
+        dia=15,
+        inicio_periodo=1,
+        fim_periodo=15,
+        mes=mes,
+        ano=ano,
+        log=log,
     )
+    if arquivo is not None:
+        arquivos.append(arquivo)
 
     if not (
         mes == agora.month
@@ -1576,18 +1834,18 @@ def baixar_relatorios_descritivos_correntista_fraction(
             date(ano, mes, 1) + timedelta(days=32)
         ).replace(day=1) - timedelta(days=1)
 
-        arquivos.append(
-            baixar_periodo_relatorio_descritivo_fraction(
-                page,
-                pasta_destino,
-                dia=ultimo_dia_mes.day,
-                inicio_periodo=16,
-                fim_periodo=ultimo_dia_mes.day,
-                mes=mes,
-                ano=ano,
-                log=log,
-            )
+        arquivo = baixar_periodo_relatorio_descritivo_fraction(
+            page,
+            pasta_destino,
+            dia=ultimo_dia_mes.day,
+            inicio_periodo=16,
+            fim_periodo=ultimo_dia_mes.day,
+            mes=mes,
+            ano=ano,
+            log=log,
         )
+        if arquivo is not None:
+            arquivos.append(arquivo)
 
     log(
         "Download dos relatórios descritivos concluído. "
@@ -1638,12 +1896,33 @@ def baixar_relatorios_descritivos_correntista_ate_data_fraction(
             "A data limite da Folha de apoio não pode estar no futuro."
         )
 
-    abrir_relatorio_descritivo_correntista_fraction(
-        page,
-        log,
-        codigo_correntista=codigo_correntista,
-        nome_correntista=nome_correntista,
-    )
+    erro_abertura: Exception | None = None
+    for tentativa_abertura in range(1, 4):
+        try:
+            abrir_relatorio_descritivo_correntista_fraction(
+                page,
+                log,
+                codigo_correntista=codigo_correntista,
+                nome_correntista=nome_correntista,
+            )
+            erro_abertura = None
+            break
+        except Exception as exc:
+            erro_abertura = exc
+            log(
+                "Não foi possível abrir o relatório descritivo "
+                f"({tentativa_abertura}/3): {type(exc).__name__}: {exc}"
+            )
+            if tentativa_abertura < 3:
+                try:
+                    page.reload(wait_until="domcontentloaded", timeout=60_000)
+                except Exception as erro_reload:
+                    log(f"A atualização da página não concluiu: {erro_reload}")
+                time.sleep(1.5 * tentativa_abertura)
+    if erro_abertura is not None:
+        raise RuntimeError(
+            f"Não foi possível abrir o relatório após 3 tentativas: {erro_abertura}"
+        ) from erro_abertura
 
     arquivos: list[Path] = []
     cursor = inicio_mes_atual
@@ -1672,31 +1951,31 @@ def baixar_relatorios_descritivos_correntista_ate_data_fraction(
         )
 
         if baixar_segunda_quinzena:
-            arquivos.append(
-                baixar_periodo_relatorio_descritivo_fraction(
-                    page,
-                    pasta_destino,
-                    dia=ultimo_dia.day,
-                    inicio_periodo=16,
-                    fim_periodo=ultimo_dia.day,
-                    mes=mes,
-                    ano=ano,
-                    log=log,
-                )
-            )
-
-        arquivos.append(
-            baixar_periodo_relatorio_descritivo_fraction(
+            arquivo = _baixar_periodo_folha_apoio_com_retentativas(
                 page,
-                pasta_destino,
-                dia=15,
-                inicio_periodo=1,
-                fim_periodo=15,
+                Path(pasta_destino),
+                dia=ultimo_dia.day,
+                inicio_periodo=16,
+                fim_periodo=ultimo_dia.day,
                 mes=mes,
                 ano=ano,
                 log=log,
             )
+            if arquivo is not None:
+                arquivos.append(arquivo)
+
+        arquivo = _baixar_periodo_folha_apoio_com_retentativas(
+            page,
+            Path(pasta_destino),
+            dia=15,
+            inicio_periodo=1,
+            fim_periodo=15,
+            mes=mes,
+            ano=ano,
+            log=log,
         )
+        if arquivo is not None:
+            arquivos.append(arquivo)
 
         if mes == 1:
             cursor = cursor.replace(

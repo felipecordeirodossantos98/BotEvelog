@@ -5,6 +5,7 @@ import re
 import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 from datetime import date, datetime
 from pathlib import Path
 from threading import Event, Lock
@@ -31,7 +32,13 @@ from utils.config import (
     HEADLESS,
     RESULTADOS_TICKETS_BUSCA,
     ARQUIVO_REGISTRO_TICKETS_BUSCA,
+    ARQUIVO_REGISTRO_PESQUISAS_TICKETS_BUSCA,
+    ARQUIVO_REGISTRO_CRIACOES_SEM_ID_TICKETS_BUSCA,
+    ARQUIVO_REGISTRO_CTES_SEM_UNIDADE_BUSCA,
     ARQUIVO_REGISTRO_OBSERVACOES_TICKETS_BUSCA,
+    BASE_DECATHLON,
+    PLANILHA_TICKETS_ABERTOS_DECATHLON,
+    PLANILHA_TICKETS_ABERTOS_GERAL,
     ABERTURA_TICKETS_BUSCA_SESSOES_SIMULTANEAS,
     SLOW_MO_MS,
     URL_PORTAL_DO_FRANQUEADO,
@@ -40,6 +47,28 @@ from utils.config import (
 
 COLUNAS_OBRIGATORIAS = (
     "Código CTE", "UF", "Destino", "Volume", "Status", "Dt Evento"
+)
+COLUNAS_TICKETS_ABERTOS = (
+    "Código CTE",
+    "Nota Fiscal",
+    "Pedido",
+    "Status da remessa",
+    "UF",
+    "Cidade",
+    "Destino",
+    "Unidade Atual",
+    "Volume",
+    "Dt Evento",
+    "Dias sem movimentação",
+    "Limite UF (dias)",
+    "Ticket ID",
+    "Status atual",
+    "Dt Evento atual",
+    "Dias sem movimentar atuais",
+    "Data da criação",
+    "Data da atualização",
+    "Status",
+    "Unidade Atual (base atual)",
 )
 LIMITES_DIAS_POR_UF = {
     **dict.fromkeys(("DF", "ES", "GO", "MG", "MS", "PR", "RJ", "RS", "SC", "SP"), 2),
@@ -109,6 +138,7 @@ Atenciosamente,""",
 PRAZO_VERIFICACAO_TICKET_ABERTO_MS = 60_000
 PRAZO_VERIFICACAO_STATUS_REMESSA_MS = 2_000
 PRAZO_CONSULTA_PAINEL_CHAMADOS_S = 30
+PORTAL_ABAS_SIMULTANEAS = 5
 TEXTO_LIMITE_SOLICITACOES_ANONIMAS = (
     "O número de novas solicitações anônimas permitidas por hora foi excedido. "
     "Tente novamente mais tarde."
@@ -178,12 +208,13 @@ class RegistroLocalTicketsBusca:
                 status = str(linha.get("Status do ticket") or "").strip()
                 if (
                     not cte
-                    or not ticket_id
                     or (
                         tem_status_legado
                         and status not in {"CRIADO", "EXISTENTE_NO_PORTAL"}
                     )
                 ):
+                    continue
+                if not ticket_id:
                     continue
                 self._dados.setdefault(cte, set()).add(ticket_id)
 
@@ -206,7 +237,11 @@ class RegistroLocalTicketsBusca:
 
     def obter(self, cte: str) -> dict[str, object] | None:
         with self._lock:
-            ticket_ids = sorted(self._dados.get(str(cte).strip(), set()))
+            ticket_ids = sorted(
+                ticket
+                for ticket in self._dados.get(str(cte).strip(), set())
+                if ticket
+            )
         return (
             {"ticket_id": ticket_ids[0], "ticket_ids": ticket_ids}
             if ticket_ids
@@ -223,6 +258,7 @@ class RegistroLocalTicketsBusca:
                 (cte, ticket_id)
                 for cte, ticket_ids in self._dados.items()
                 for ticket_id in sorted(ticket_ids)
+                if ticket_id
             ]
 
     def registrar(self, cte: str, ticket_id: str) -> None:
@@ -233,6 +269,218 @@ class RegistroLocalTicketsBusca:
         with self._lock:
             self._dados.setdefault(cte, set()).add(ticket_id)
             self._gravar_arquivo()
+
+
+class RegistroPesquisasTickets:
+    """Registra CTEs que já apareceram na pesquisa do Painel Chamados."""
+
+    CABECALHO = ("CTE", "Ticket")
+
+    def __init__(
+        self,
+        caminho: Path = ARQUIVO_REGISTRO_PESQUISAS_TICKETS_BUSCA,
+    ) -> None:
+        self.caminho = Path(caminho)
+        self.caminho.parent.mkdir(parents=True, exist_ok=True)
+        self._dados: dict[str, set[str]] = {}
+        self._lock = Lock()
+        self._carregar()
+        if not self.caminho.exists():
+            self._gravar()
+
+    def _carregar(self) -> None:
+        if not self.caminho.is_file() or self.caminho.stat().st_size == 0:
+            return
+        with self.caminho.open("r", encoding="utf-8-sig", newline="") as arquivo:
+            leitor = csv.DictReader(arquivo, delimiter="\t")
+            for linha in leitor:
+                cte = str(linha.get("CTE") or "").strip()
+                ticket = str(linha.get("Ticket") or "").strip()
+                if cte:
+                    self._dados.setdefault(cte, set())
+                    if ticket:
+                        self._dados[cte].add(ticket)
+
+    def _gravar(self) -> None:
+        temporario = self.caminho.with_suffix(self.caminho.suffix + ".tmp")
+        with temporario.open("w", encoding="utf-8", newline="") as arquivo:
+            escritor = csv.writer(
+                arquivo,
+                delimiter="\t",
+                lineterminator="\n",
+                quoting=csv.QUOTE_MINIMAL,
+            )
+            escritor.writerow(self.CABECALHO)
+            for cte, tickets in sorted(self._dados.items()):
+                if tickets:
+                    escritor.writerows((cte, ticket) for ticket in sorted(tickets))
+                else:
+                    escritor.writerow((cte, ""))
+        temporario.replace(self.caminho)
+
+    def registrar_encontrado(self, cte: str, ticket_ids: list[str]) -> None:
+        cte = str(cte).strip()
+        if not cte:
+            return
+        tickets = {
+            str(ticket).strip()
+            for ticket in ticket_ids
+            if str(ticket).strip()
+        }
+        with self._lock:
+            existentes = self._dados.setdefault(cte, set())
+            anteriores = len(existentes)
+            existentes.update(tickets)
+            if len(existentes) != anteriores or (not tickets and anteriores == 0):
+                self._gravar()
+
+    def obter(self, cte: str) -> list[str] | None:
+        with self._lock:
+            if cte not in self._dados:
+                return None
+            return sorted(self._dados[cte])
+
+
+class RegistroCliquesSemTicketId:
+    """Registra CTEs enviados pelo botão Enviar sem ID de ticket capturado."""
+
+    CABECALHO = ("CTE",)
+
+    def __init__(
+        self,
+        caminho: Path = ARQUIVO_REGISTRO_CRIACOES_SEM_ID_TICKETS_BUSCA,
+    ) -> None:
+        self.caminho = Path(caminho)
+        self.caminho.parent.mkdir(parents=True, exist_ok=True)
+        self._ctes: set[str] = set()
+        self._ctes_normalizados: set[str] = set()
+        self._lock = Lock()
+        self._carregar()
+        if not self.caminho.exists():
+            self._gravar()
+
+    def _carregar(self) -> None:
+        if not self.caminho.is_file():
+            return
+        with self.caminho.open("r", encoding="utf-8-sig", newline="") as arquivo:
+            leitor = csv.DictReader(arquivo, delimiter="\t")
+            for linha in leitor:
+                cte = str(linha.get("CTE") or "").strip()
+                if cte:
+                    self._ctes.add(cte)
+                    chave = re.sub(r"\D", "", cte)
+                    if chave:
+                        self._ctes_normalizados.add(chave)
+
+    def _gravar(self) -> None:
+        temporario = self.caminho.with_suffix(self.caminho.suffix + ".tmp")
+        with temporario.open("w", encoding="utf-8", newline="") as arquivo:
+            escritor = csv.writer(
+                arquivo,
+                delimiter="\t",
+                lineterminator="\n",
+                quoting=csv.QUOTE_MINIMAL,
+            )
+            escritor.writerow(self.CABECALHO)
+            escritor.writerows((cte,) for cte in sorted(self._ctes))
+        temporario.replace(self.caminho)
+
+    def registrar(self, cte: str) -> None:
+        cte = str(cte).strip()
+        if not cte:
+            return
+        with self._lock:
+            if cte in self._ctes:
+                return
+            self._ctes.add(cte)
+            chave = re.sub(r"\D", "", cte)
+            if chave:
+                self._ctes_normalizados.add(chave)
+            self._gravar()
+
+    def remover(self, cte: object) -> None:
+        chave = re.sub(r"\D", "", str(cte or ""))
+        if not chave:
+            return
+        with self._lock:
+            removidos = {
+                valor
+                for valor in self._ctes
+                if re.sub(r"\D", "", valor) == chave
+            }
+            if not removidos:
+                return
+            self._ctes.difference_update(removidos)
+            self._ctes_normalizados.discard(chave)
+            self._gravar()
+
+    def contem(self, cte: object) -> bool:
+        chave = re.sub(r"\D", "", str(cte or ""))
+        with self._lock:
+            return bool(chave) and chave in self._ctes_normalizados
+
+    def listar_ctes(self) -> set[str]:
+        with self._lock:
+            return set(self._ctes_normalizados)
+
+
+class RegistroCTEsSemUnidade:
+    """Guarda CTEs cuja franquia não existe nas opções apresentadas pelo Portal."""
+
+    def __init__(
+        self,
+        caminho: Path = ARQUIVO_REGISTRO_CTES_SEM_UNIDADE_BUSCA,
+    ) -> None:
+        self.caminho = Path(caminho)
+        self.caminho.parent.mkdir(parents=True, exist_ok=True)
+        self._ctes: set[str] = set()
+        self._lock = Lock()
+        self._carregar()
+        if not self.caminho.exists():
+            self._gravar()
+
+    @staticmethod
+    def _normalizar_cte(cte: object) -> str:
+        return re.sub(r"\D", "", str(cte or ""))
+
+    def _carregar(self) -> None:
+        if not self.caminho.is_file():
+            return
+        with self.caminho.open("r", encoding="utf-8-sig") as arquivo:
+            for linha in arquivo:
+                valor = linha.strip()
+                if not valor or valor.upper() in {"CTE", "CÓDIGO CTE"}:
+                    continue
+                cte = self._normalizar_cte(valor.split("\t", maxsplit=1)[0])
+                if cte:
+                    self._ctes.add(cte)
+
+    def _gravar(self) -> None:
+        temporario = self.caminho.with_suffix(self.caminho.suffix + ".tmp")
+        with temporario.open("w", encoding="utf-8", newline="") as arquivo:
+            arquivo.write("CTE\n")
+            for cte in sorted(self._ctes):
+                arquivo.write(f"{cte}\n")
+        temporario.replace(self.caminho)
+
+    def listar(self) -> set[str]:
+        with self._lock:
+            return set(self._ctes)
+
+    def contem(self, cte: object) -> bool:
+        chave = self._normalizar_cte(cte)
+        with self._lock:
+            return chave in self._ctes
+
+    def registrar(self, cte: object) -> None:
+        chave = self._normalizar_cte(cte)
+        if not chave:
+            return
+        with self._lock:
+            if chave in self._ctes:
+                return
+            self._ctes.add(chave)
+            self._gravar()
 
 
 class RegistroObservacoesFraction:
@@ -459,6 +707,8 @@ def _preparar_fila_elegivel(
 ) -> pd.DataFrame:
     hoje = hoje or date.today()
     fila = tabela.copy()
+    fila["Código CTE"] = fila["Código CTE"].fillna("").astype(str).str.strip()
+    fila["_chave_cte"] = fila["Código CTE"].str.replace(r"\D", "", regex=True)
     fila["Status normalizado"] = _normalizar_coluna_texto(fila["Status"])
     if "Descricao" in fila:
         descricao_normalizada = _normalizar_coluna_texto(fila["Descricao"])
@@ -535,7 +785,10 @@ def _preparar_fila_elegivel(
         na_position="last",
         kind="stable",
     )
-    return fila.drop(columns="_dias_alem_limite")
+    # Uma remessa só pode gerar uma solicitação. A ordenação mantém primeiro
+    # a linha elegível mais grave caso o arquivo repita o mesmo CTE.
+    fila = fila.drop_duplicates(subset=["_chave_cte"], keep="first")
+    return fila.drop(columns=["_dias_alem_limite", "_chave_cte"])
 
 
 def _salvar_relatorio_resultados(
@@ -572,14 +825,331 @@ def _salvar_relatorio_resultados(
         )
         if coluna in tabela
     ]
-    fila_elegivel = (
-        tabela.loc[tabela["Elegível"].fillna(False), colunas]
-        if "Elegível" in tabela
-        else tabela.loc[:, colunas]
+    # O arquivo de resultados deve listar somente tickets efetivamente
+    # confirmados nesta execução. Elegibilidade ou clique enviado, sem ID,
+    # não confirmam que o Portal criou a solicitação.
+    status_ticket = (
+        tabela["Resultado do ticket"].fillna("").astype(str).str.strip()
+        if "Resultado do ticket" in tabela
+        else pd.Series("", index=tabela.index)
     )
+    ticket_id = (
+        tabela["Ticket ID"].fillna("").astype(str).str.strip()
+        if "Ticket ID" in tabela
+        else pd.Series("", index=tabela.index)
+    )
+    tickets_abertos_na_execucao = status_ticket.eq("Criado") & ticket_id.ne("")
+    if "Elegível" in tabela:
+        elegibilidade = tabela["Elegível"].fillna(False)
+        reprocessamento_sem_id = tabela.get(
+            "_Reprocessar clique sem ID",
+            pd.Series(False, index=tabela.index),
+        ).fillna(False)
+        tickets_abertos_na_execucao &= elegibilidade | reprocessamento_sem_id
+    fila_elegivel = tabela.loc[tickets_abertos_na_execucao, colunas]
     temporario = caminho.with_name(f".{caminho.stem}.tmp.xlsx")
     with pd.ExcelWriter(temporario, engine="openpyxl") as escritor:
         fila_elegivel.to_excel(escritor, sheet_name="Fila de tickets", index=False)
+    temporario.replace(caminho)
+    return caminho
+
+
+def _atualizar_planilha_tickets_abertos_decathlon(
+    tabela: pd.DataFrame,
+    registro: RegistroLocalTicketsBusca,
+    log: Callable[[str], None],
+) -> Path | None:
+    """Atualiza o histórico Decathlon com a base principal e o painel de tickets."""
+    caminho = PLANILHA_TICKETS_ABERTOS_DECATHLON
+    caminho.parent.mkdir(parents=True, exist_ok=True)
+
+    def chave_cte(valor: object) -> str:
+        return re.sub(r"\D", "", str(valor or ""))
+
+    def texto_presente(valor: object) -> bool:
+        return str(valor or "").strip().lower() not in {"", "nan", "none", "<na>"}
+
+    base_principal: dict[str, dict[str, object]] = {}
+    caminho_base_principal = BASE_DECATHLON / "base_decathlon.xlsx"
+    if caminho_base_principal.is_file():
+        try:
+            dados_base = pd.read_excel(
+                caminho_base_principal,
+                header=1,
+                dtype=str,
+                keep_default_na=False,
+                engine="openpyxl",
+            )
+            colunas_base = {_normalizar(coluna): coluna for coluna in dados_base.columns}
+            coluna_cte = next(
+                (
+                    colunas_base[nome]
+                    for nome in ("CODIGO", "CODIGO CTE", "CTE")
+                    if nome in colunas_base
+                ),
+                None,
+            )
+            coluna_nf = next(
+                (
+                    colunas_base[nome]
+                    for nome in ("NOTA FISCAL", "NF")
+                    if nome in colunas_base
+                ),
+                None,
+            )
+            coluna_pedido = colunas_base.get("PEDIDO")
+            coluna_unidade_atual = colunas_base.get("UNIDADE ATUAL")
+            if coluna_cte:
+                for linha_base in dados_base.to_dict(orient="records"):
+                    chave = chave_cte(linha_base.get(coluna_cte))
+                    if chave:
+                        base_principal.setdefault(
+                            chave,
+                            {
+                                "Nota Fiscal": linha_base.get(coluna_nf, "")
+                                if coluna_nf else "",
+                                "Pedido": linha_base.get(coluna_pedido, "")
+                                if coluna_pedido else "",
+                                "Unidade Atual (base atual)": linha_base.get(
+                                    coluna_unidade_atual, ""
+                                ) if coluna_unidade_atual else "",
+                            },
+                        )
+            else:
+                log(
+                    "A base principal Decathlon não tem uma coluna de CTE reconhecida; "
+                    "não foi possível completar Nota Fiscal e Pedido."
+                )
+        except Exception as erro:
+            log(
+                "Não consegui consultar a base principal Decathlon para completar "
+                f"Nota Fiscal e Pedido: {type(erro).__name__}: {erro}"
+            )
+
+    tickets_gerais: dict[tuple[str, str], dict[str, object]] = {}
+    ticket_por_cte: dict[str, dict[str, object]] = {}
+    if PLANILHA_TICKETS_ABERTOS_GERAL.is_file():
+        try:
+            tabela_geral = pd.read_excel(
+                PLANILHA_TICKETS_ABERTOS_GERAL,
+                sheet_name="Tickets abertos",
+                dtype=object,
+                keep_default_na=False,
+                engine="openpyxl",
+            )
+            for linha_geral in tabela_geral.to_dict(orient="records"):
+                chave = chave_cte(linha_geral.get("Número da Remessa"))
+                if not chave:
+                    continue
+                id_ticket_geral = str(linha_geral.get("ID") or "").strip().lstrip("#")
+                if id_ticket_geral:
+                    tickets_gerais[(chave, id_ticket_geral)] = linha_geral
+                ticket_por_cte.setdefault(chave, linha_geral)
+            log(
+                f"Consultados {len(tabela_geral)} ticket(s) em tickets_abertos_geral.xlsx "
+                "para sincronizar data de criação, atualização e status."
+            )
+        except Exception as erro:
+            log(
+                "Não consegui consultar tickets_abertos_geral.xlsx: "
+                f"{type(erro).__name__}: {erro}"
+            )
+
+    historico_existente: dict[tuple[str, str], dict[str, object]] = {}
+    if caminho.is_file():
+        try:
+            planilha_existente = pd.read_excel(
+                caminho,
+                sheet_name="Tickets abertos",
+                dtype=object,
+                keep_default_na=False,
+                engine="openpyxl",
+            )
+            for linha in planilha_existente.to_dict(orient="records"):
+                chave = chave_cte(linha.get("Código CTE"))
+                ticket_id = str(linha.get("Ticket ID") or "").strip()
+                if chave and ticket_id:
+                    historico_existente[(chave, ticket_id)] = linha
+        except Exception as erro:
+            log(
+                "Não consegui ler a planilha consolidada de tickets; ela foi "
+                f"mantida sem alteração: {type(erro).__name__}: {erro}"
+            )
+            return caminho
+
+    dados_atuais: dict[str, dict[str, object]] = {}
+    if "Código CTE" in tabela:
+        for linha in tabela.to_dict(orient="records"):
+            chave = chave_cte(linha.get("Código CTE"))
+            if chave:
+                dados_atuais.setdefault(chave, linha)
+
+    hoje = pd.Timestamp(date.today())
+    linhas_saida: list[dict[str, object]] = []
+    for cte, ticket_id in sorted(registro.listar_registros()):
+        chave = chave_cte(cte)
+        ticket = str(ticket_id).strip()
+        if not chave or not ticket:
+            continue
+
+        linha_atual = dados_atuais.get(chave)
+        linha_anterior = historico_existente.get((chave, ticket), {})
+        if linha_anterior:
+            linha_saida = {
+                coluna: (
+                    linha_anterior.get("Status", "")
+                    if coluna == "Status da remessa"
+                    else (
+                        ""
+                        if coluna == "Status"
+                        and "Status da remessa" not in linha_anterior
+                        else linha_anterior.get(coluna, "")
+                    )
+                )
+                for coluna in (*COLUNAS_TICKETS_ABERTOS[:13], *COLUNAS_TICKETS_ABERTOS[16:])
+            }
+        else:
+            linha_saida = {
+                coluna: (
+                    (linha_atual or {}).get("Status", "")
+                    if coluna == "Status da remessa"
+                    else (linha_atual or {}).get(coluna, "")
+                )
+                for coluna in COLUNAS_TICKETS_ABERTOS[:12]
+            }
+            linha_saida["Ticket ID"] = ticket
+
+        linha_saida["Código CTE"] = str(cte).strip()
+        linha_saida["Ticket ID"] = ticket
+        dados_principal = base_principal.get(chave, {})
+        for coluna in ("Nota Fiscal", "Pedido"):
+            if not texto_presente(linha_saida.get(coluna)) and texto_presente(
+                dados_principal.get(coluna)
+            ):
+                linha_saida[coluna] = dados_principal[coluna]
+        linha_saida["Unidade Atual (base atual)"] = dados_principal.get(
+            "Unidade Atual (base atual)", ""
+        )
+        if linha_atual:
+            linha_saida["Status da remessa"] = linha_atual.get("Status", "")
+            linha_saida["Status atual"] = linha_atual.get("Status", "")
+            evento_atual = linha_atual.get("Dt Evento", "")
+            linha_saida["Dt Evento atual"] = evento_atual
+            data_evento = pd.to_datetime(
+                evento_atual,
+                dayfirst=True,
+                errors="coerce",
+            )
+            linha_saida["Dias sem movimentar atuais"] = (
+                int((hoje - data_evento.normalize()).days)
+                if not pd.isna(data_evento)
+                else ""
+            )
+        else:
+            linha_saida["Status atual"] = linha_anterior.get("Status atual", "")
+            linha_saida["Dt Evento atual"] = linha_anterior.get(
+                "Dt Evento atual", ""
+            )
+            linha_saida["Dias sem movimentar atuais"] = linha_anterior.get(
+                "Dias sem movimentar atuais", ""
+            )
+        linha_ticket_geral = tickets_gerais.get((chave, ticket)) or ticket_por_cte.get(chave)
+        if linha_ticket_geral:
+            for coluna in ("Data da criação", "Data da atualização", "Status"):
+                valor = linha_ticket_geral.get(coluna, "")
+                if texto_presente(valor):
+                    linha_saida[coluna] = valor
+        linhas_saida.append(linha_saida)
+
+    consolidado = pd.DataFrame(
+        linhas_saida,
+        columns=COLUNAS_TICKETS_ABERTOS,
+    )
+    temporario = caminho.with_name(f".{caminho.stem}.tmp.xlsx")
+    try:
+        with pd.ExcelWriter(temporario, engine="openpyxl") as escritor:
+            consolidado.to_excel(
+                escritor,
+                sheet_name="Tickets abertos",
+                index=False,
+            )
+        temporario.replace(caminho)
+    except Exception as erro:
+        temporario.unlink(missing_ok=True)
+        log(
+            "Não consegui atualizar a planilha consolidada de tickets: "
+            f"{type(erro).__name__}: {erro}"
+        )
+        return caminho
+
+    log(
+        f"Planilha consolidada atualizada: {len(consolidado)} ticket(s), "
+        f"em {caminho}. Nota Fiscal e Pedido foram completados pela base principal, "
+        "e data de criação, atualização e status foram sincronizados com "
+        "tickets_abertos_geral.xlsx."
+    )
+    return caminho
+
+
+def _criar_caminho_relatorio_sem_unidade() -> Path:
+    pasta = RESULTADOS_TICKETS_BUSCA
+    pasta.mkdir(parents=True, exist_ok=True)
+    base = pasta / f"pedidos_sem_unidade_{datetime.now():%Y%m%d_%H%M%S}.xlsx"
+    caminho = base
+    sequencia = 2
+    while caminho.exists():
+        caminho = base.with_name(f"{base.stem}_{sequencia}{base.suffix}")
+        sequencia += 1
+    return caminho
+
+
+def _salvar_relatorio_sem_unidade(
+    tabela: pd.DataFrame,
+    caminho: Path,
+) -> Path | None:
+    status = (
+        tabela["Resultado do ticket"].fillna("").astype(str).str.strip()
+        if "Resultado do ticket" in tabela
+        else pd.Series("", index=tabela.index)
+    )
+    sem_unidade = status.isin(
+        {
+            "Sem unidade encontrada",
+            "Ignorado: sem unidade encontrada em execução anterior",
+        }
+    )
+    if not sem_unidade.any():
+        return None
+
+    colunas = [
+        coluna
+        for coluna in (
+            "Código CTE",
+            "Nota Fiscal",
+            "Pedido",
+            "Status",
+            "UF",
+            "Cidade",
+            "Destino",
+            "Unidade Atual",
+            "Volume",
+            "Dt Evento",
+            "Dias sem movimentação",
+            "Limite UF (dias)",
+            "Resultado do preenchimento",
+        )
+        if coluna in tabela
+    ]
+    relatorio = tabela.loc[sem_unidade, colunas].rename(
+        columns={"Resultado do preenchimento": "Motivo"}
+    )
+    temporario = caminho.with_name(f".{caminho.stem}.tmp.xlsx")
+    with pd.ExcelWriter(temporario, engine="openpyxl") as escritor:
+        relatorio.to_excel(
+            escritor,
+            sheet_name="Sem unidade",
+            index=False,
+        )
     temporario.replace(caminho)
     return caminho
 
@@ -839,7 +1409,6 @@ def _registrar_solicitacao_existente(
     page,
     cte: str,
     destino_portal: str,
-    registro: RegistroLocalTicketsBusca,
     log: Callable[[str], None],
     timeout_ms: int,
 ) -> dict[str, object] | None:
@@ -860,13 +1429,7 @@ def _registrar_solicitacao_existente(
             "seguindo para o próximo sem criar ticket."
         )
         return existente
-    existente["Observação Fraction"] = (
-        "Pendente"
-        if existente.get("Ticket ID")
-        else "Não executada: ID não capturado"
-    )
-    if existente.get("Ticket ID"):
-        registro.registrar(cte, str(existente["Ticket ID"]))
+    existente["Observação Fraction"] = "Não executada: solicitação preexistente"
     log(
         f"CTE {cte}: já existe solicitação aberta "
         f"{existente.get('Ticket ID') or '(ID não capturado)'}; envio ignorado."
@@ -876,22 +1439,40 @@ def _registrar_solicitacao_existente(
 
 def _capturar_id_ticket(page) -> str:
     rotulo_id = page.get_by_text("ID", exact=True)
-    _aguardar_elemento_unico(rotulo_id, "identificador ID após o envio")
+    try:
+        rotulo_id.wait_for(state="visible", timeout=10_000)
+        if rotulo_id.count() == 1:
+            for profundidade in range(1, 13):
+                ancestral = rotulo_id.locator(
+                    "xpath=" + "/".join([".."] * profundidade)
+                )
+                try:
+                    texto = ancestral.inner_text(timeout=3_000)
+                except PlaywrightTimeoutError:
+                    continue
+                correspondencia = re.search(r"#\s*(\d+)", texto)
+                if correspondencia:
+                    return correspondencia.group(1)
+    except Exception:
+        pass
 
-    for profundidade in range(1, 7):
-        ancestral = rotulo_id.locator(
-            "xpath=" + "/".join([".."] * profundidade)
-        )
-        try:
-            texto = ancestral.inner_text(timeout=3_000)
-        except PlaywrightTimeoutError:
-            continue
-        correspondencia = re.search(r"#\s*(\d+)", texto)
-        if correspondencia:
-            return correspondencia.group(1)
+    # Em algumas respostas do Zendesk o rótulo e o número ficam em ramos
+    # diferentes do DOM. Nesse caso, procura o par ID #número no texto visível
+    # inteiro, sem aceitar outros números da página como Ticket ID.
+    try:
+        texto_pagina = page.locator("body").inner_text(timeout=5_000)
+    except Exception:
+        texto_pagina = ""
+    correspondencia = re.search(
+        r"\bID\s*#\s*(\d{4,})\b",
+        texto_pagina,
+        flags=re.IGNORECASE,
+    )
+    if correspondencia:
+        return correspondencia.group(1)
 
-    # Fallback alinhado ao elemento mapeado na interface: o número fica
-    # apresentado junto do caractere # após a criação.
+    # Fallback alinhado ao elemento mapeado na interface: o número pode
+    # aparecer junto do caractere #, mesmo sem o rótulo ID no mesmo bloco.
     marcadores = page.get_by_text("#")
     for indice in range(min(marcadores.count(), 20)):
         try:
@@ -911,6 +1492,7 @@ def _preencher_solicitacao(
     numero: int,
     log: Callable[[str], None],
     registro: RegistroLocalTicketsBusca,
+    registro_cliques_sem_id: RegistroCliquesSemTicketId,
     cliente: str = "Decathlon",
 ) -> dict[str, object]:
     _verificar_limite_solicitacoes(page)
@@ -948,7 +1530,6 @@ def _preencher_solicitacao(
         page,
         cte,
         destino_portal,
-        registro,
         log,
         timeout_ms=PRAZO_VERIFICACAO_STATUS_REMESSA_MS,
     )
@@ -1016,7 +1597,6 @@ def _preencher_solicitacao(
         page,
         cte,
         destino_portal,
-        registro,
         log,
         timeout_ms=1_500,
     )
@@ -1042,7 +1622,6 @@ def _preencher_solicitacao(
         page,
         cte,
         destino_portal,
-        registro,
         log,
         timeout_ms=PRAZO_VERIFICACAO_TICKET_ABERTO_MS,
     )
@@ -1102,6 +1681,11 @@ def _preencher_solicitacao(
     try:
         ticket_id = _capturar_id_ticket(page)
     except Exception as erro:
+        registro_cliques_sem_id.registrar(cte)
+        log(
+            f"CTE {cte}: o envio foi clicado, mas não consegui confirmar o ID "
+            f"do ticket: {type(erro).__name__}: {erro}"
+        )
         resultado["Ticket ID"] = ""
         resultado["Resultado do ticket"] = "Enviado; ID não capturado"
         resultado["Resultado do preenchimento"] = (
@@ -1177,15 +1761,25 @@ def _abrir_proxima_solicitacao(
         campo_remessa.fill("", timeout=60_000)
 
 
-def _abrir_sessao_portal(playwright, numero_sessao: int, log):
-    browser = playwright.chromium.launch(
-        headless=HEADLESS,
-        slow_mo=SLOW_MO_MS,
-        args=["--start-maximized"],
-    )
-    context = None
+def _abrir_sessao_portal(
+    playwright,
+    numero_sessao: int,
+    log,
+    *,
+    browser=None,
+    context=None,
+):
+    possui_browser = browser is None
+    possui_contexto = context is None
+    if possui_browser:
+        browser = playwright.chromium.launch(
+            headless=False,
+            slow_mo=SLOW_MO_MS,
+            args=["--start-maximized"],
+        )
     try:
-        context = browser.new_context(no_viewport=True)
+        if possui_contexto:
+            context = browser.new_context(no_viewport=True)
         page = context.new_page()
         page.set_default_timeout(60_000)
         page.set_default_navigation_timeout(180_000)
@@ -1196,20 +1790,30 @@ def _abrir_sessao_portal(playwright, numero_sessao: int, log):
             timeout=180_000,
         )
         campo_email = page.get_by_role("textbox", name="E-mail", exact=True)
-        _aguardar_elemento_unico(campo_email, "campo E-mail")
-        campo_email.fill(PORTAL_DO_FRANQUEADO_USER, timeout=60_000)
-        campo_senha = page.get_by_role("textbox", name="Senha", exact=True)
-        _aguardar_elemento_unico(campo_senha, "campo Senha")
-        campo_senha.fill(PORTAL_DO_FRANQUEADO_PASSWORD, timeout=60_000)
-        page.get_by_role("button", name="ENTRAR", exact=True).click(timeout=60_000)
-        log(f"[Portal sessão {numero_sessao}] Login concluído.")
+        try:
+            campo_email.wait_for(state="visible", timeout=8_000)
+        except PlaywrightTimeoutError:
+            log(
+                f"[Portal sessão {numero_sessao}] A sessão compartilhada "
+                "já está autenticada."
+            )
+        else:
+            _aguardar_elemento_unico(campo_email, "campo E-mail")
+            campo_email.fill(PORTAL_DO_FRANQUEADO_USER, timeout=60_000)
+            campo_senha = page.get_by_role("textbox", name="Senha", exact=True)
+            _aguardar_elemento_unico(campo_senha, "campo Senha")
+            campo_senha.fill(PORTAL_DO_FRANQUEADO_PASSWORD, timeout=60_000)
+            page.get_by_role("button", name="ENTRAR", exact=True).click(timeout=60_000)
+            log(f"[Portal sessão {numero_sessao}] Login concluído.")
 
         page.locator("#img-alerta").click(timeout=60_000)
         page.get_by_role("img").nth(3).click(timeout=60_000)
         page.get_by_role("link", name="Atendimento", exact=True).hover(
             timeout=60_000
         )
-        page.get_by_role("link", name="Matriz", exact=True).hover(timeout=60_000)
+        page.get_by_role("link", name="Matriz", exact=True).hover(
+            timeout=60_000
+        )
         log(f"[Portal sessão {numero_sessao}] Abrindo a tela Solicitação.")
         with page.expect_popup(timeout=60_000) as popup_info:
             link_solicitacao = page.get_by_role(
@@ -1218,25 +1822,94 @@ def _abrir_sessao_portal(playwright, numero_sessao: int, log):
             _aguardar_elemento_unico(link_solicitacao, "link Solicitação")
             link_solicitacao.click(timeout=60_000)
         formulario = popup_info.value
+        page.close()
         formulario.set_default_timeout(60_000)
         formulario.set_default_navigation_timeout(180_000)
         formulario.wait_for_load_state("domcontentloaded", timeout=180_000)
+        campo_remessa = formulario.get_by_role(
+            "textbox",
+            name="Número da Remessa",
+            exact=True,
+        )
         _aguardar_elemento_unico(
-            formulario.get_by_role("textbox", name="Número da Remessa", exact=True),
+            campo_remessa,
             "Número da Remessa",
         )
         log(f"[Portal sessão {numero_sessao}] Formulário pronto.")
         return browser, context, formulario
     except Exception:
-        fechar_recurso_playwright_seguro(context, log)
-        fechar_recurso_playwright_seguro(browser, log)
+        if possui_contexto:
+            fechar_recurso_playwright_seguro(context, log)
+        if possui_browser:
+            fechar_recurso_playwright_seguro(browser, log)
         raise
+
+
+def _verificar_disponibilidade_criacao_ticket(log: Callable[[str], None]) -> None:
+    """Faz um único login inicial e confirma que o formulário pode ser usado."""
+    browser = context = page = None
+    log("Checando disponibilidade de criação de tickets em uma sessão única.")
+    try:
+        with sync_playwright() as playwright:
+            try:
+                browser, context, page = _abrir_sessao_portal(
+                    playwright,
+                    0,
+                    log,
+                )
+                _verificar_limite_solicitacoes(page)
+                titulo = page.get_by_role(
+                    "heading",
+                    name="Enviar uma solicitação",
+                    exact=True,
+                )
+                campo_remessa = page.get_by_role(
+                    "textbox",
+                    name="Número da Remessa",
+                    exact=True,
+                )
+                botao_enviar = page.get_by_role(
+                    "button",
+                    name="Enviar",
+                    exact=True,
+                )
+                _aguardar_elemento_unico(
+                    titulo,
+                    "título do formulário de solicitação",
+                    timeout=20_000,
+                )
+                _aguardar_elemento_unico(
+                    campo_remessa,
+                    "campo Número da Remessa no preflight",
+                    timeout=20_000,
+                )
+                _aguardar_elemento_unico(
+                    botao_enviar,
+                    "botão Enviar no preflight",
+                    timeout=20_000,
+                )
+                _verificar_limite_solicitacoes(page)
+                log(
+                    "Criação de tickets disponível: formulário carregado e "
+                    "sem bloqueio do Portal. Iniciando o fluxo normal."
+                )
+            finally:
+                fechar_recurso_playwright_seguro(context, log)
+                fechar_recurso_playwright_seguro(browser, log)
+    except Exception as erro:
+        mensagem = (
+            "Criação de tickets indisponível no preflight; a execução foi "
+            f"encerrada antes das consultas e aberturas: "
+            f"{type(erro).__name__}: {erro}"
+        )
+        log(mensagem)
+        raise RuntimeError(mensagem) from erro
 
 
 def _abrir_sessao_painel_chamados(playwright, numero_sessao: int, log):
     """Abre o Painel Chamados no Portal, repetindo se o Zendesk pedir login."""
     browser = playwright.chromium.launch(
-        headless=HEADLESS,
+        headless=False,
         slow_mo=SLOW_MO_MS,
         args=["--start-maximized"],
     )
@@ -1286,44 +1959,45 @@ def _abrir_sessao_painel_chamados(playwright, numero_sessao: int, log):
             portal.get_by_role("link", name="Matriz", exact=True).hover(
                 timeout=60_000
             )
-
-            paginas_antes = list(context.pages)
             link_painel = portal.get_by_role(
                 "link", name="Painel Chamados", exact=True
             )
-            try:
-                link_painel.wait_for(state="visible", timeout=20_000)
-            except PlaywrightTimeoutError:
-                log(
-                    f"[Painel sessão {numero_sessao}] Link Painel Chamados "
-                    "não apareceu; vou recarregar o caminho."
-                )
-                portal.close()
-                continue
+            link_painel.wait_for(state="visible", timeout=20_000)
             link_painel.click(timeout=60_000)
-            portal.wait_for_timeout(1_000)
-            paginas_novas = [
-                pagina for pagina in context.pages if pagina not in paginas_antes
-            ]
-            painel = paginas_novas[-1] if paginas_novas else portal
-            painel.set_default_timeout(60_000)
-            painel.set_default_navigation_timeout(180_000)
+            prazo_painel = time.monotonic() + 45
+            painel = None
+            while time.monotonic() < prazo_painel:
+                # O link pode abrir outra guia, redirecionar a atual ou cair
+                # temporariamente na autenticação do Zendesk. Procura a página
+                # pelo conteúdo real em todas as guias, sem presumir qual abriu.
+                for candidata in reversed(context.pages):
+                    try:
+                        cabecalho = candidata.get_by_role(
+                            "heading",
+                            name="Minhas solicitações",
+                            exact=True,
+                        )
+                        if cabecalho.count() and cabecalho.is_visible():
+                            painel = candidata
+                            break
+                    except Exception:
+                        continue
+                if painel is not None:
+                    break
+                portal.wait_for_timeout(500)
 
-            cabecalho = painel.get_by_role(
-                "heading", name="Minhas solicitações", exact=True
-            )
-            try:
-                cabecalho.wait_for(state="visible", timeout=30_000)
-            except PlaywrightTimeoutError:
+            if painel is None:
                 log(
                     f"[Painel sessão {numero_sessao}] A tela Minhas solicitações "
-                    "não apareceu (possível tela de login do Zendesk); tentando novamente."
+                    "não apareceu em nenhuma guia (possível redirecionamento para "
+                    "login do Zendesk); tentando novamente."
                 )
-                if painel != portal:
-                    fechar_recurso_playwright_seguro(painel, log)
-                fechar_recurso_playwright_seguro(portal, log)
+                for pagina_aberta in list(context.pages):
+                    fechar_recurso_playwright_seguro(pagina_aberta, log)
                 continue
 
+            painel.set_default_timeout(60_000)
+            painel.set_default_navigation_timeout(180_000)
             log(f"[Painel sessão {numero_sessao}] Minhas solicitações carregada.")
             return browser, context, painel
 
@@ -1412,6 +2086,261 @@ def _consultar_cte_painel_chamados(page, cte: str) -> dict[str, object]:
     }
 
 
+def _linhas_tabela_tickets_abertos(page) -> list[dict[str, str]]:
+    """Lê as seis colunas da tabela atual do Zendesk em uma única avaliação."""
+    return page.locator("#zr-results-body").evaluate(
+        """tbody => Array.from(tbody.querySelectorAll('tr')).map(tr => {
+          const texto = seletor => (tr.querySelector(seletor)?.innerText || '').trim();
+          const idLink = tr.querySelector('a[href*="/requests/"]');
+          const idHref = idLink?.getAttribute('href')?.match(/\\/requests\\/(\\d+)/)?.[1] || '';
+          return {
+            'Assunto do ticket': texto('.zr-col-subject'),
+            'ID': (texto('.zr-col-id').replace(/^#/, '').trim() || idHref),
+            'Número da Remessa': texto('.zr-col-remessa'),
+            'Data da criação': texto('.zr-col-created-at'),
+            'Data da atualização': texto('.zr-col-updated-at'),
+            'Status': texto('.zr-col-status')
+          };
+        }).filter(linha => Object.values(linha).some(valor => valor))"""
+    )
+
+
+def _aguardar_loading_tickets_sumir(page, log: Callable[[str], None]) -> None:
+    """Aguarda o loading da página finalizar antes de ler a tabela."""
+    loading = page.locator("#zr-loading-state")
+    log("Aguardando #zr-loading-state desaparecer antes de coletar a tabela.")
+    loading.wait_for(state="hidden", timeout=180_000)
+
+
+MESES_PORTUGUES = {
+    "jan": 1, "janeiro": 1,
+    "fev": 2, "fevereiro": 2,
+    "mar": 3, "marco": 3,
+    "abr": 4, "abril": 4,
+    "mai": 5, "maio": 5,
+    "jun": 6, "junho": 6,
+    "jul": 7, "julho": 7,
+    "ago": 8, "agosto": 8,
+    "set": 9, "setembro": 9,
+    "out": 10, "outubro": 10,
+    "nov": 11, "novembro": 11,
+    "dez": 12, "dezembro": 12,
+}
+
+
+def _converter_data_ticket(valor: object) -> datetime | None:
+    """Converte datas exibidas em português para valores de data do Excel."""
+    texto = str(valor or "").strip()
+    if not texto:
+        return None
+    texto_normalizado = unicodedata.normalize("NFKD", texto)
+    texto_normalizado = "".join(
+        caractere
+        for caractere in texto_normalizado
+        if not unicodedata.combining(caractere)
+    ).lower()
+    correspondencia = re.search(
+        r"(\d{1,2})\s+de\s+([a-z.]+)\s+de\s+(\d{4})",
+        texto_normalizado,
+    )
+    if correspondencia:
+        dia = int(correspondencia.group(1))
+        mes_texto = correspondencia.group(2).rstrip(".")
+        mes = MESES_PORTUGUES.get(mes_texto)
+        if mes:
+            return datetime(int(correspondencia.group(3)), mes, dia)
+    data = pd.to_datetime(texto, dayfirst=True, errors="coerce")
+    if pd.isna(data):
+        return None
+    return data.to_pydatetime()
+
+
+def _salvar_planilha_tickets(
+    tabela: pd.DataFrame,
+    destino: Path,
+    nome_aba: str,
+    log: Callable[[str], None],
+) -> None:
+    """Substitui o retrato anterior e grava datas como valores Excel formatados."""
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    tabela = tabela.copy()
+    colunas_data = ["Data da criação", "Data da atualização"]
+    for coluna in colunas_data:
+        if coluna in tabela:
+            tabela[coluna] = tabela[coluna].map(_converter_data_ticket)
+    temporario = destino.with_name(f".{destino.stem}.tmp.xlsx")
+    try:
+        with pd.ExcelWriter(temporario, engine="openpyxl") as escritor:
+            tabela.to_excel(escritor, sheet_name=nome_aba, index=False)
+        planilha = load_workbook(temporario)
+        aba = planilha[nome_aba]
+        cabecalhos = {
+            str(celula.value): celula.column
+            for celula in aba[1]
+            if celula.value is not None
+        }
+        for coluna in colunas_data:
+            indice = cabecalhos.get(coluna)
+            if indice:
+                for linha in range(2, aba.max_row + 1):
+                    aba.cell(linha, indice).number_format = "dd/mm/yyyy"
+        planilha.save(temporario)
+        temporario.replace(destino)
+        log(f"Planilha atualizada e substituída: {destino}")
+    finally:
+        temporario.unlink(missing_ok=True)
+
+
+def _coletar_tickets_painel(
+    page,
+    estado: str,
+    log: Callable[[str], None],
+    atualizar_progresso: Callable[[int, int], None] | None = None,
+) -> pd.DataFrame:
+    """Espera a tabela estabilizar e percorre as páginas até Próxima acabar."""
+
+    def aguardar_tabela_estavel(
+        timeout_s: int = 90,
+        assinatura_pagina_anterior: tuple[str, ...] | None = None,
+    ) -> tuple[tuple[str, ...], list[dict[str, str]]]:
+        _aguardar_loading_tickets_sumir(page, log)
+        prazo = time.monotonic() + timeout_s
+        assinatura_estavel: tuple[str, ...] | None = None
+        estavel_desde: float | None = None
+        while time.monotonic() < prazo:
+            pagina_atual = _linhas_tabela_tickets_abertos(page)
+            assinatura_atual = tuple(
+                "|".join(str(linha.get(coluna, "")) for coluna in (
+                    "ID", "Número da Remessa", "Status"
+                ))
+                for linha in pagina_atual
+            )
+            vazio = page.locator("#zr-empty-state").count() > 0 and page.locator(
+                "#zr-empty-state"
+            ).is_visible()
+            tabela_pronta = bool(assinatura_atual) or vazio
+            mudou = (
+                assinatura_pagina_anterior is None
+                or assinatura_atual != assinatura_pagina_anterior
+            )
+            if tabela_pronta and mudou and assinatura_atual == assinatura_estavel:
+                if estavel_desde is None:
+                    estavel_desde = time.monotonic()
+                elif time.monotonic() - estavel_desde >= 2:
+                    return assinatura_atual, pagina_atual
+            else:
+                assinatura_estavel = assinatura_atual
+                estavel_desde = time.monotonic() if tabela_pronta else None
+            page.wait_for_timeout(300)
+        raise RuntimeError(
+            f"A tabela de solicitações {estado} não apareceu ou não estabilizou."
+        )
+
+    log(f"Aguardando a tabela de solicitações {estado} carregar e estabilizar.")
+    aguardar_tabela_estavel()
+    linhas: list[dict[str, str]] = []
+    assinaturas_vistas: set[tuple[str, ...]] = set()
+    numero_pagina = 0
+    while True:
+        numero_pagina += 1
+        pagina = _linhas_tabela_tickets_abertos(page)
+        assinatura = tuple(
+            "|".join(str(linha.get(coluna, "")) for coluna in (
+                "ID", "Número da Remessa", "Status"
+            ))
+            for linha in pagina
+        )
+        if assinatura and assinatura in assinaturas_vistas:
+            raise RuntimeError(
+                f"A paginação retornou conteúdo repetido na página {numero_pagina}; "
+                "a coleta foi interrompida sem gravar uma planilha parcial."
+            )
+        if assinatura:
+            assinaturas_vistas.add(assinatura)
+        linhas.extend(pagina)
+        log(f"Página {numero_pagina} coletada: {len(pagina)} ticket(s).")
+
+        proxima = page.get_by_role("button", name="Próxima", exact=True)
+        if not proxima.count():
+            break
+        try:
+            if not proxima.is_visible(timeout=1_000):
+                break
+            if proxima.is_disabled():
+                break
+            if (proxima.get_attribute("aria-disabled") or "").lower() == "true":
+                break
+        except PlaywrightTimeoutError:
+            break
+
+        assinatura_anterior = assinatura
+        proxima.click(timeout=60_000)
+        assinatura_seguinte, _ = aguardar_tabela_estavel(
+            assinatura_pagina_anterior=assinatura_anterior
+        )
+        if assinatura_seguinte == assinatura_anterior:
+            raise RuntimeError(
+                f"A tabela não avançou após clicar em Próxima (página {numero_pagina})."
+            )
+
+    ids = [linha["ID"] for linha in linhas if linha.get("ID")]
+    if len(ids) != len(linhas):
+        raise RuntimeError(
+            f"A coleta encontrou {len(linhas) - len(ids)} linha(s) sem ID de ticket; "
+            "nenhuma planilha nova será gravada."
+        )
+    if len(set(ids)) != len(ids):
+        raise RuntimeError(
+            "A paginação trouxe IDs de ticket repetidos; nenhuma planilha nova será gravada."
+        )
+    log(f"Captura de {estado} concluída: {len(linhas)} ticket(s) em {numero_pagina} página(s).")
+    return pd.DataFrame(
+        linhas,
+        columns=[
+            "Assunto do ticket",
+            "ID",
+            "Número da Remessa",
+            "Data da criação",
+            "Data da atualização",
+            "Status",
+        ],
+    )
+
+
+def atualizar_planilha_tickets_abertos_geral(
+    log: Callable[[str], None],
+    atualizar_progresso: Callable[[int, int], None] | None = None,
+) -> Path:
+    """Atualiza a planilha geral de tickets abertos."""
+    destino = PLANILHA_TICKETS_ABERTOS_GERAL
+    destino.parent.mkdir(parents=True, exist_ok=True)
+    if destino.is_file():
+        destino.unlink()
+        log(f"Removida planilha anterior para substituição: {destino}")
+    browser = context = page = None
+    with sync_playwright() as playwright:
+        try:
+            browser, context, page = _abrir_sessao_painel_chamados(
+                playwright, 1, log
+            )
+            tabela_abertas = _coletar_tickets_painel(
+                page,
+                "abertas",
+                log,
+                atualizar_progresso=atualizar_progresso,
+            )
+            _salvar_planilha_tickets(
+                tabela_abertas,
+                destino,
+                "Tickets abertos",
+                log,
+            )
+        finally:
+            fechar_recurso_playwright_seguro(context, log)
+            fechar_recurso_playwright_seguro(browser, log)
+    return destino
+
+
 def _fechar_dialogo_filtros_painel(page, cte: str) -> None:
     """Fecha o diálogo Filtros se estiver aberto no Painel Chamados."""
     cancelar = page.get_by_role("button", name="Cancelar", exact=True)
@@ -1428,6 +2357,7 @@ def _fechar_dialogo_filtros_painel(page, cte: str) -> None:
 def _processar_lote_consulta_painel(
     numero_sessao: int,
     lote: list[tuple[object, pd.Series]],
+    registro_pesquisas: RegistroPesquisasTickets,
     log: Callable[[str], None],
     progresso: Callable[[], None],
 ) -> list[tuple[object, dict[str, object]]]:
@@ -1468,6 +2398,14 @@ def _processar_lote_consulta_painel(
                 )
                 try:
                     resultado = _consultar_cte_painel_chamados(page, cte)
+                    if resultado.get("encontrou"):
+                        registro_pesquisas.registrar_encontrado(
+                            cte,
+                            [
+                                str(ticket_id)
+                                for ticket_id in resultado.get("ticket_ids", [])
+                            ],
+                        )
                 except Exception as erro:
                     resultado = {
                         "erro_consulta": (
@@ -1528,36 +2466,58 @@ def _registrar_ticket_existente_na_tabela(
         )
 
 
+def _erro_indica_unidade_nao_encontrada(erro: Exception) -> bool:
+    mensagem = _normalizar(str(erro))
+    if "FRANQUIA=" not in mensagem:
+        return False
+    return (
+        "NENHUMA OPCAO APARECEU" in mensagem
+        or re.search(r"ENCONTREI\s+0(?:\.|\s|$)", mensagem) is not None
+    )
+
+
 def _processar_lote_portal(
     numero_sessao: int,
     lote: list[tuple[object, pd.Series]],
     registro: RegistroLocalTicketsBusca,
+    registro_cliques_sem_id: RegistroCliquesSemTicketId,
+    registro_sem_unidade: RegistroCTEsSemUnidade,
     log: Callable[[str], None],
     progresso: Callable[[], None],
     cliente: str = "Decathlon",
+    sessao_compartilhada: tuple[object, object, object, object] | None = None,
 ) -> list[tuple[object, dict[str, object]]]:
-    """Processa um lote em navegador próprio para esta thread."""
+    """Processa um lote no navegador próprio ou numa guia compartilhada."""
     resultados: list[tuple[object, dict[str, object]]] = []
     browser = context = page = None
-    with sync_playwright() as playwright:
-        for tentativa in range(1, 4):
-            try:
-                browser, context, page = _abrir_sessao_portal(
-                    playwright,
-                    numero_sessao,
-                    log,
-                )
-                break
-            except Exception as erro:
-                log(
-                    f"[Portal sessão {numero_sessao}] Falha ao iniciar "
-                    f"(tentativa {tentativa}/3): {type(erro).__name__}: {erro}"
-                )
-                fechar_recurso_playwright_seguro(context, log)
-                fechar_recurso_playwright_seguro(browser, log)
-                browser = context = page = None
-                if tentativa < 3:
-                    time.sleep(2)
+    possui_recursos = sessao_compartilhada is None
+    gerenciador_playwright = (
+        sync_playwright()
+        if possui_recursos
+        else nullcontext(sessao_compartilhada[0])
+    )
+    with gerenciador_playwright as playwright:
+        if sessao_compartilhada is not None:
+            _playwright, browser, context, page = sessao_compartilhada
+        else:
+            for tentativa in range(1, 4):
+                try:
+                    browser, context, page = _abrir_sessao_portal(
+                        playwright,
+                        numero_sessao,
+                        log,
+                    )
+                    break
+                except Exception as erro:
+                    log(
+                        f"[Portal sessão {numero_sessao}] Falha ao iniciar "
+                        f"(tentativa {tentativa}/3): {type(erro).__name__}: {erro}"
+                    )
+                    fechar_recurso_playwright_seguro(context, log)
+                    fechar_recurso_playwright_seguro(browser, log)
+                    browser = context = page = None
+                    if tentativa < 3:
+                        time.sleep(2)
 
         if page is None:
             mensagem = "Não processado: não foi possível abrir sessão do Portal após 3 tentativas"
@@ -1606,6 +2566,7 @@ def _processar_lote_portal(
                         indice + 2,
                         log,
                         registro,
+                        registro_cliques_sem_id,
                         cliente,
                     )
                 except LimiteSolicitacoesAnonimasError as erro:
@@ -1651,7 +2612,6 @@ def _processar_lote_portal(
                             page,
                             cte,
                             destino_portal,
-                            registro,
                             log,
                             timeout_ms=1_000,
                         )
@@ -1662,6 +2622,20 @@ def _processar_lote_portal(
 
                     if resultado_existente:
                         resultado = resultado_existente
+                    elif _erro_indica_unidade_nao_encontrada(erro):
+                        registro_sem_unidade.registrar(cte)
+                        resultado = {
+                            "Resultado do ticket": "Sem unidade encontrada",
+                            "Resultado do preenchimento": str(erro),
+                            "Observação Fraction": (
+                                "Não executada: unidade do Portal não encontrada"
+                            ),
+                        }
+                        log(
+                            f"CTE {cte}: nenhuma unidade/franquia correspondente "
+                            "foi encontrada; salvo no estado para não repetir "
+                            "a consulta nas próximas execuções."
+                        )
                     else:
                         resultado = {
                             "Resultado do preenchimento": (
@@ -1706,17 +2680,76 @@ def _processar_lote_portal(
                                 "anônimas excedido"
                             )
                         else:
+                            log(
+                                f"[Portal sessão {numero_sessao}] O link para o "
+                                f"próximo formulário não apareceu ({erro}); vou "
+                                "refazer a abertura completa da sessão."
+                            )
+                            if possui_recursos:
+                                fechar_recurso_playwright_seguro(context, log)
+                                fechar_recurso_playwright_seguro(browser, log)
+                                browser = context = page = None
+                            else:
+                                fechar_recurso_playwright_seguro(page, log)
+                                page = None
+                            erro_reabertura = None
+                            for tentativa_reabertura in range(1, 4):
+                                try:
+                                    log(
+                                        f"[Portal sessão {numero_sessao}] "
+                                        "Reabrindo o Portal pelo fluxo completo "
+                                        f"(tentativa {tentativa_reabertura}/3)."
+                                    )
+                                    browser, context, page = _abrir_sessao_portal(
+                                        playwright,
+                                        numero_sessao,
+                                        log,
+                                        **(
+                                            {}
+                                            if possui_recursos
+                                            else {
+                                                "browser": browser,
+                                                "context": context,
+                                            }
+                                        ),
+                                    )
+                                    erro_reabertura = None
+                                    break
+                                except Exception as erro_nova_sessao:
+                                    erro_reabertura = erro_nova_sessao
+                                    log(
+                                        f"[Portal sessão {numero_sessao}] Falha "
+                                        "ao reabrir o formulário "
+                                        f"({tentativa_reabertura}/3): "
+                                        f"{type(erro_nova_sessao).__name__}: "
+                                        f"{erro_nova_sessao}"
+                                    )
+                                    if possui_recursos:
+                                        fechar_recurso_playwright_seguro(context, log)
+                                        fechar_recurso_playwright_seguro(browser, log)
+                                        browser = context = page = None
+                                    else:
+                                        fechar_recurso_playwright_seguro(page, log)
+                                        page = None
+                                    if tentativa_reabertura < 3:
+                                        time.sleep(2)
+
+                            if erro_reabertura is None and page is not None:
+                                log(
+                                    f"[Portal sessão {numero_sessao}] Formulário "
+                                    "reaberto; continuando a fila no próximo CTE."
+                                )
+                                continue
+
                             mensagem = (
-                                "Não processado: formulário seguinte indisponível"
-                            )
-                        log(
-                            f"[Portal sessão {numero_sessao}] "
-                            + (
-                                f"{mensagem}: {erro}"
+                                "Interrompido: limite de novas solicitações anônimas excedido"
                                 if EVENTO_LIMITE_SOLICITACOES.is_set()
-                                else f"Não consegui abrir o próximo formulário: {erro}"
+                                else "Não processado: falha ao reabrir formulário após 3 tentativas"
                             )
-                        )
+                            log(
+                                f"[Portal sessão {numero_sessao}] {mensagem}: "
+                                f"{erro_reabertura or erro}"
+                            )
                         for indice_pendente, _linha_pendente in lote[posicao:]:
                             resultados.append(
                                 (
@@ -1735,8 +2768,9 @@ def _processar_lote_portal(
                             progresso()
                         break
         finally:
-            fechar_recurso_playwright_seguro(context, log)
-            fechar_recurso_playwright_seguro(browser, log)
+            if possui_recursos:
+                fechar_recurso_playwright_seguro(context, log)
+                fechar_recurso_playwright_seguro(browser, log)
     return resultados
 
 
@@ -1790,7 +2824,7 @@ def _registrar_observacoes_fraction(
                     browser = playwright.chromium.launch(
                         headless=HEADLESS,
                         slow_mo=500,
-                        args=["--start-maximized"],
+                        args=[] if HEADLESS else ["--start-minimized"],
                     )
                     context = browser.new_context(no_viewport=True)
                     page = context.new_page()
@@ -1932,24 +2966,218 @@ def executar_automacao(
             + ", ".join(sorted(faltantes))
         )
 
+    ctes_planilha = df_entrada["Código CTE"].fillna("").astype(str).str.replace(
+        r"\D", "", regex=True
+    )
+    duplicados_planilha = int(
+        ctes_planilha.loc[ctes_planilha.ne("")].duplicated().sum()
+    )
     tabela = _preparar_fila_elegivel(df_entrada)
+    if duplicados_planilha:
+        log(
+            f"{duplicados_planilha} linha(s) repetida(s) de CTE removida(s); "
+            "cada CTE seguirá uma única vez para consulta e abertura."
+        )
     tabela["Destino usado no Portal"] = tabela["Destino"].map(
         _destino_para_pesquisa_portal
     )
     registro = RegistroLocalTicketsBusca()
+    registro_pesquisas = RegistroPesquisasTickets()
+    registro_cliques_sem_id = RegistroCliquesSemTicketId()
+    registro_sem_unidade = RegistroCTEsSemUnidade()
     registro_observacoes = RegistroObservacoesFraction()
     caminho_relatorio = _salvar_relatorio_resultados(tabela)
+    caminho_relatorio_sem_unidade = _criar_caminho_relatorio_sem_unidade()
     fila_portal: list[tuple[object, pd.Series]] = []
+    ctes_enfileirados: set[str] = set()
 
     total_elegiveis = int(tabela["Elegível"].sum())
+    ctes_com_clique_sem_id = registro_cliques_sem_id.listar_ctes()
+    chaves_base = tabela["Código CTE"].astype(str).str.replace(
+        r"\D", "", regex=True
+    )
+    # O arquivo de cliques sem ID é uma fila de recuperação temporária.
+    # Se a base atual mostra que o pedido já não atende aos critérios de
+    # abertura (por exemplo, recebeu movimentação), não deve continuar sendo
+    # pesquisado nem reaparecer como pendência nas próximas execuções.
+    mascara_recuperacao_inelegivel = (
+        chaves_base.isin(ctes_com_clique_sem_id) & ~tabela["Elegível"]
+    )
+    recuperacoes_inelegiveis = tabela.loc[mascara_recuperacao_inelegivel]
+    chaves_recuperacao_inelegivel = set(
+        chaves_base.loc[mascara_recuperacao_inelegivel]
+    )
+    for _, linha in recuperacoes_inelegiveis.iterrows():
+        cte = str(linha["Código CTE"]).strip()
+        registro_cliques_sem_id.remover(cte)
+    ctes_com_clique_sem_id.difference_update(chaves_recuperacao_inelegivel)
+    if not recuperacoes_inelegiveis.empty:
+        motivos = recuperacoes_inelegiveis["Resultado"].value_counts().to_dict()
+        resumo_motivos = "; ".join(
+            f"{motivo}: {quantidade}"
+            for motivo, quantidade in motivos.items()
+        )
+        log(
+            f"{len(recuperacoes_inelegiveis)} CTE(s) removido(s) de "
+            "cliques_sem_ticket_id.txt por não atenderem mais aos critérios "
+            f"atuais de abertura ({resumo_motivos})."
+        )
+    tabela["_Reprocessar clique sem ID"] = chaves_base.isin(
+        ctes_com_clique_sem_id
+    )
+    mascara_fila = tabela["Elegível"] | tabela["_Reprocessar clique sem ID"]
+    total_fila = int(mascara_fila.sum())
+    recuperacoes_fora_elegibilidade = int(
+        (tabela["_Reprocessar clique sem ID"] & ~tabela["Elegível"]).sum()
+    )
+    ctes_com_clique_na_base = set(chaves_base.loc[tabela["_Reprocessar clique sem ID"]])
+    ctes_clique_fora_base = ctes_com_clique_sem_id - ctes_com_clique_na_base
+    ctes_bloqueados_sem_unidade = registro_sem_unidade.listar()
+    quantidade_bloqueados = 0
+    for indice, linha in tabela.loc[mascara_fila].iterrows():
+        cte = str(linha["Código CTE"]).strip()
+        if RegistroCTEsSemUnidade._normalizar_cte(cte) not in ctes_bloqueados_sem_unidade:
+            continue
+        quantidade_bloqueados += 1
+        tabela.loc[indice, "Resultado do ticket"] = (
+            "Ignorado: sem unidade encontrada em execução anterior"
+        )
+        tabela.loc[indice, "Resultado do preenchimento"] = (
+            "Este CTE está no arquivo de estado de unidades não encontradas; "
+            "remova-o do arquivo para tentar novamente."
+        )
+        tabela.loc[indice, "Observação Fraction"] = "Não executada"
+
     log(f"Planilha lida: {len(tabela)} pedido(s), usando somente colunas necessárias.")
     log(f"Relatório de acompanhamento: {caminho_relatorio}")
     log(f"Registro local CTE-ticket: {ARQUIVO_REGISTRO_TICKETS_BUSCA}")
     log(
-        f"{total_elegiveis} pedido(s) elegível(is) para consulta no Painel Chamados."
+        "Registro local de CTEs encontrados na pesquisa: "
+        f"{ARQUIVO_REGISTRO_PESQUISAS_TICKETS_BUSCA}"
+    )
+    log(
+        "Registro local de envios sem ID capturado: "
+        f"{ARQUIVO_REGISTRO_CRIACOES_SEM_ID_TICKETS_BUSCA}"
+    )
+    log(
+        "Registro local de CTEs sem unidade: "
+        f"{ARQUIVO_REGISTRO_CTES_SEM_UNIDADE_BUSCA}"
+    )
+    log(
+        f"{total_elegiveis} pedido(s) elegível(is) para verificação de ticket."
+    )
+    if recuperacoes_fora_elegibilidade:
+        log(
+            f"{recuperacoes_fora_elegibilidade} CTE(s) do arquivo "
+            "cliques_sem_ticket_id.txt serão revisados mesmo fora da "
+            "elegibilidade atual, pois o envio anterior pode ter criado ticket."
+        )
+    if ctes_clique_fora_base:
+        log(
+            f"{len(ctes_clique_fora_base)} CTE(s) do arquivo "
+            "cliques_sem_ticket_id.txt não estão na base importada e não "
+            "podem ser consultados nem enviados nesta execução."
+        )
+
+    fila_consulta: list[tuple[object, pd.Series]] = []
+    quantidade_encontrados_localmente = 0
+    quantidade_cliques_sem_id = 0
+    quantidade_recuperados_clique_local = 0
+    for indice, linha in tabela.loc[mascara_fila].iterrows():
+        cte = str(linha["Código CTE"]).strip()
+        clique_sem_id = registro_cliques_sem_id.contem(cte)
+        if registro_sem_unidade.contem(cte) and not clique_sem_id:
+            continue
+
+        # Primeiro reaproveita os resultados persistidos. Só consulta o
+        # Painel Chamados quando nenhum dos estados locais conhece o CTE.
+        pesquisa_local = registro_pesquisas.obter(cte)
+        ticket_local = registro.obter(cte)
+        ticket_ids = set(pesquisa_local or [])
+        if ticket_local:
+            ticket_ids.update(ticket_local.get("ticket_ids", []))
+
+        # O clique sem ID é uma criação potencial. Se uma busca anterior já
+        # recuperou os IDs, promove-os ao registro de tickets criados e deixa
+        # a fila do Fraction tratar as observações pendentes.
+        if clique_sem_id and ticket_ids and not ticket_local:
+            for ticket_id in sorted(ticket_ids):
+                registro.registrar(cte, ticket_id)
+            ticket_local = registro.obter(cte)
+            quantidade_recuperados_clique_local += 1
+            log(
+                f"CTE {cte}: ticket(s) recuperado(s) do estado de pesquisa "
+                "após envio sem ID; promovido(s) para tickets_busca.txt."
+            )
+
+        if clique_sem_id and ticket_ids:
+            registro_cliques_sem_id.remover(cte)
+            log(
+                f"CTE {cte}: ticket confirmado nos arquivos locais; "
+                "removido de cliques_sem_ticket_id.txt."
+            )
+
+        if ticket_local or (pesquisa_local is not None and not clique_sem_id):
+            if ticket_local:
+                ticket_ids.update(ticket_local.get("ticket_ids", []))
+            origem = (
+                (
+                    "Ticket recuperado após envio anterior sem ID"
+                    if clique_sem_id
+                    else "Ticket recuperado dos arquivos locais"
+                )
+                if ticket_ids
+                else "CTE já encontrado na pesquisa local"
+            )
+            _registrar_ticket_existente_na_tabela(
+                tabela,
+                indice,
+                cte,
+                sorted(ticket_ids),
+                registro_observacoes,
+                origem,
+            )
+            quantidade_encontrados_localmente += 1
+            continue
+
+        if clique_sem_id:
+            quantidade_cliques_sem_id += 1
+        fila_consulta.append((indice, linha))
+
+    if quantidade_bloqueados:
+        log(
+            f"{quantidade_bloqueados} CTE(s) com unidade não encontrada em "
+            "execuções anteriores foram retirados da fila de consulta."
+        )
+    if quantidade_encontrados_localmente:
+        log(
+            f"{quantidade_encontrados_localmente} CTE(s) com ticket já registrado "
+            "em tickets_busca.txt ou pesquisas_tickets.txt foram resolvidos "
+            "localmente e retirados da consulta ao Painel Chamados."
+        )
+    if quantidade_recuperados_clique_local:
+        log(
+            f"{quantidade_recuperados_clique_local} CTE(s) enviados sem ID "
+            "foram promovidos do estado de pesquisa para tickets_busca.txt; "
+            "as observações pendentes serão processadas no Fraction."
+        )
+    if quantidade_cliques_sem_id:
+        log(
+            f"{quantidade_cliques_sem_id} CTE(s) com envio anterior sem ID "
+            "capturado continuam na consulta ao Painel para confirmar o ticket."
+        )
+    log(
+        f"Fila do Painel Chamados reduzida para {len(fila_consulta)} CTE(s) "
+        f"de {total_fila} pedido(s) elegível(is) ou em recuperação de envio sem ID."
     )
 
-    fila_consulta = list(tabela.loc[tabela["Elegível"]].iterrows())
+    if fila_consulta:
+        if atualizar_progresso:
+            atualizar_progresso("PRECHECK", 0, 1)
+        _verificar_disponibilidade_criacao_ticket(log)
+        if atualizar_progresso:
+            atualizar_progresso("PRECHECK", 1, 1)
+
     if fila_consulta:
         quantidade_sessoes_consulta = min(
             ABERTURA_TICKETS_BUSCA_SESSOES_SIMULTANEAS,
@@ -1984,6 +3212,7 @@ def executar_automacao(
                     _processar_lote_consulta_painel,
                     indice + 1,
                     lote,
+                    registro_pesquisas,
                     log,
                     avancar_progresso_consulta,
                 ): lote
@@ -2017,19 +3246,57 @@ def executar_automacao(
             ]
 
             if encontrado:
-                for ticket_id in ticket_ids:
-                    registro.registrar(cte, ticket_id)
+                envio_anterior_sem_id = registro_cliques_sem_id.contem(cte)
+                if envio_anterior_sem_id and ticket_ids:
+                    for ticket_id in ticket_ids:
+                        registro.registrar(cte, ticket_id)
+                    registro_cliques_sem_id.remover(cte)
+                    log(
+                        f"CTE {cte}: ticket(s) {', '.join(ticket_ids)} "
+                        "recuperado(s) no Painel após envio anterior sem ID; "
+                        "adicionado(s) a tickets_busca.txt para observação no Fraction "
+                        "e removido(s) de cliques_sem_ticket_id.txt."
+                    )
                 _registrar_ticket_existente_na_tabela(
                     tabela,
                     indice,
                     cte,
                     ticket_ids,
                     registro_observacoes,
-                    "Já existe solicitação Busca no Painel Chamados",
+                    (
+                        "Ticket recuperado após envio anterior sem ID"
+                        if envio_anterior_sem_id and ticket_ids
+                        else "Já existe solicitação Busca no Painel Chamados"
+                    ),
+                )
+                tabela.loc[indice, "Observação Fraction"] = (
+                    "Não executada: ticket preexistente"
                 )
                 log(
                     f"CTE {cte}: localizado no Painel Chamados; "
                     f"ticket(s) {', '.join(ticket_ids) if ticket_ids else '(ID não capturado)'}."
+                )
+                continue
+
+            registro_pesquisado = registro_pesquisas.obter(cte)
+            if registro_pesquisado is not None:
+                ticket_ids_conhecidos = [
+                    ticket for ticket in registro_pesquisado if ticket
+                ]
+                _registrar_ticket_existente_na_tabela(
+                    tabela,
+                    indice,
+                    cte,
+                    ticket_ids_conhecidos,
+                    registro_observacoes,
+                    "Ticket já encontrado em pesquisa anterior",
+                )
+                tabela.loc[indice, "Observação Fraction"] = (
+                    "Não executada: ticket preexistente"
+                )
+                log(
+                    f"CTE {cte}: resultado positivo da pesquisa anterior; "
+                    "não será enviado para criação."
                 )
                 continue
 
@@ -2063,6 +3330,14 @@ def executar_automacao(
                 log(f"CTE {cte}: removido da fila de abertura por falha na consulta.")
                 continue
 
+            chave_cte = re.sub(r"\D", "", cte)
+            if chave_cte in ctes_enfileirados:
+                log(
+                    f"CTE {cte}: já está na fila de abertura; a repetição foi "
+                    "ignorada para evitar solicitação duplicada."
+                )
+                continue
+            ctes_enfileirados.add(chave_cte)
             fila_portal.append((indice, linha))
             tabela.loc[indice, "Resultado do ticket"] = (
                 "Não encontrado no Painel Chamados; aguardando abertura"
@@ -2076,17 +3351,14 @@ def executar_automacao(
 
     if fila_portal:
         log("===== PORTAL DO FRANQUEADO: ABERTURA DE TICKETS =====")
-        quantidade_sessoes = min(
-            ABERTURA_TICKETS_BUSCA_SESSOES_SIMULTANEAS,
-            len(fila_portal),
-        )
+        quantidade_sessoes = min(PORTAL_ABAS_SIMULTANEAS, len(fila_portal))
         lotes_portal = [
             fila_portal[indice::quantidade_sessoes]
             for indice in range(quantidade_sessoes)
         ]
         log(
-            f"Abrindo {quantidade_sessoes} sessão(ões) simultânea(s) "
-            "no Portal do Franqueado."
+            f"Abrindo {quantidade_sessoes} guias do Portal do Franqueado "
+            "em uma única janela."
         )
         progresso_lock = Lock()
         progresso_atual = 0
@@ -2102,42 +3374,115 @@ def executar_automacao(
                         len(fila_portal),
                     )
 
-        with ThreadPoolExecutor(max_workers=quantidade_sessoes) as executor:
-            futuros = {
-                executor.submit(
-                    _processar_lote_portal,
-                    indice + 1,
-                    lote,
-                    registro,
-                    log,
-                    avancar_progresso_portal,
-                    cliente,
-                ): lote
-                for indice, lote in enumerate(lotes_portal)
-            }
-            for futuro in as_completed(futuros):
-                lote = futuros[futuro]
-                try:
-                    resultados_lote = futuro.result()
-                except Exception as erro:
-                    mensagem = (
-                        f"Falha na sessão do Portal: {type(erro).__name__}: {erro}"
-                    )
-                    log(mensagem)
-                    resultados_lote = [
-                        (
-                            indice,
-                            {
-                                "Resultado do ticket": mensagem,
-                                "Resultado do preenchimento": mensagem,
-                            },
+        browser = context = None
+        sessoes_portal = []
+        try:
+            with sync_playwright() as playwright:
+                browser = playwright.chromium.launch(
+                    headless=False,
+                    slow_mo=SLOW_MO_MS,
+                    args=["--start-maximized"],
+                )
+                context = browser.new_context(no_viewport=True)
+                for indice in range(quantidade_sessoes):
+                    sessao = None
+                    for tentativa in range(1, 4):
+                        try:
+                            sessao = _abrir_sessao_portal(
+                                playwright,
+                                indice + 1,
+                                log,
+                                browser=browser,
+                                context=context,
+                            )
+                            break
+                        except Exception as erro:
+                            log(
+                                f"[Portal guia {indice + 1}] Falha ao abrir "
+                                f"(tentativa {tentativa}/3): "
+                                f"{type(erro).__name__}: {erro}"
+                            )
+                            if tentativa < 3:
+                                time.sleep(2)
+                    sessoes_portal.append(sessao)
+
+                for indice, lote in enumerate(lotes_portal):
+                    sessao = sessoes_portal[indice]
+                    if sessao is None:
+                        mensagem = (
+                            "Não processado: não foi possível abrir a guia "
+                            "do Portal após 3 tentativas"
                         )
-                        for indice, _linha in lote
-                    ]
-                for indice, resultado in resultados_lote:
-                    for coluna, valor in resultado.items():
-                        tabela.loc[indice, coluna] = valor
-                _salvar_relatorio_resultados(tabela, caminho_relatorio)
+                        resultados_lote = [
+                            (
+                                linha_indice,
+                                {
+                                    "Resultado do ticket": mensagem,
+                                    "Resultado do preenchimento": mensagem,
+                                },
+                            )
+                            for linha_indice, _linha in lote
+                        ]
+                        for _ in lote:
+                            avancar_progresso_portal()
+                    else:
+                        try:
+                            resultados_lote = _processar_lote_portal(
+                                indice + 1,
+                                lote,
+                                registro,
+                                registro_cliques_sem_id,
+                                registro_sem_unidade,
+                                log,
+                                avancar_progresso_portal,
+                                cliente,
+                                sessao_compartilhada=(
+                                    playwright,
+                                    sessao[0],
+                                    sessao[1],
+                                    sessao[2],
+                                ),
+                            )
+                        except Exception as erro:
+                            mensagem = (
+                                f"Falha na guia do Portal: {type(erro).__name__}: {erro}"
+                            )
+                            log(mensagem)
+                            resultados_lote = [
+                                (
+                                    linha_indice,
+                                    {
+                                        "Resultado do ticket": mensagem,
+                                        "Resultado do preenchimento": mensagem,
+                                    },
+                                )
+                                for linha_indice, _linha in lote
+                            ]
+                            for _ in lote:
+                                avancar_progresso_portal()
+
+                    try:
+                        for indice_linha, resultado in resultados_lote:
+                            for coluna, valor in resultado.items():
+                                tabela.loc[indice_linha, coluna] = valor
+                        _salvar_relatorio_resultados(tabela, caminho_relatorio)
+                        caminho_sem_unidade = _salvar_relatorio_sem_unidade(
+                            tabela,
+                            caminho_relatorio_sem_unidade,
+                        )
+                        if caminho_sem_unidade:
+                            log(
+                                "Planilha de pedidos sem unidade encontrada atualizada: "
+                                f"{caminho_sem_unidade}"
+                            )
+                    except Exception as erro:
+                        mensagem = (
+                            f"Falha na guia do Portal: {type(erro).__name__}: {erro}"
+                        )
+                        log(mensagem)
+        finally:
+            fechar_recurso_playwright_seguro(context, log)
+            fechar_recurso_playwright_seguro(browser, log)
 
     if EVENTO_LIMITE_SOLICITACOES.is_set():
         log(
@@ -2168,7 +3513,44 @@ def executar_automacao(
             tabela.loc[ctes_atualizados.eq(cte), "Observação Fraction"] = status
 
     _salvar_relatorio_resultados(tabela, caminho_relatorio)
+    caminho_sem_unidade = _salvar_relatorio_sem_unidade(
+        tabela,
+        caminho_relatorio_sem_unidade,
+    )
+    if caminho_sem_unidade:
+        log(
+            "Planilha de pedidos sem unidade encontrada salva em: "
+            f"{caminho_sem_unidade}"
+        )
     log(f"Relatório final salvo em: {caminho_relatorio}")
+    log("===== ATUALIZAÇÃO GERAL DE TICKETS ABERTOS =====")
     if atualizar_progresso:
-        atualizar_progresso("CONCLUIDO", total_elegiveis, total_elegiveis)
-    return tabela.loc[tabela["Elegível"].fillna(False)].copy(), caminho_relatorio
+        atualizar_progresso("TICKETS_ABERTOS", 0, 0)
+    try:
+        def progresso_tickets_abertos(atual: int, total: int) -> None:
+            if atualizar_progresso:
+                atualizar_progresso("TICKETS_ABERTOS", atual, total)
+
+        atualizar_planilha_tickets_abertos_geral(
+            log,
+            atualizar_progresso=progresso_tickets_abertos,
+        )
+    except Exception as erro:
+        log(
+            "Não foi possível atualizar as planilhas gerais de tickets; "
+            "a coleta foi interrompida: "
+            f"{type(erro).__name__}: {erro}"
+        )
+    if cliente == "Decathlon":
+        log("Atualizando a base consolidada Decathlon como última etapa.")
+        _atualizar_planilha_tickets_abertos_decathlon(
+            tabela,
+            registro,
+            log,
+        )
+    if atualizar_progresso:
+        atualizar_progresso("CONCLUIDO", total_fila, total_fila)
+    return tabela.loc[mascara_fila].drop(
+        columns=["_Reprocessar clique sem ID"],
+        errors="ignore",
+    ).copy(), caminho_relatorio

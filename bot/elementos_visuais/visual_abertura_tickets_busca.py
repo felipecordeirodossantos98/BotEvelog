@@ -74,9 +74,11 @@ def _mostrar_painel_execucao() -> None:
         atual = int(estado.get("atual", 0))
         total = int(estado.get("total", 0))
         rotulo = {
+            "PRECHECK": "Verificando disponibilidade de criação no Portal",
             "CONSULTA": "Consultando tickets no Painel Chamados",
             "PORTAL": "Preenchendo solicitações no Portal do Franqueado",
             "FRACTION": "Registrando os tickets no Fraction",
+            "TICKETS_ABERTOS": "Atualizando tickets abertos no Painel Chamados",
             "Preparando": "Preparando automação",
         }.get(fase_progresso, fase_progresso)
         if total:

@@ -47,6 +47,11 @@ estado/**
 !estado/**/
 !estado/**/.gitkeep
 
+# Bases de clientes: manter no repositório apenas a estrutura das pastas
+bases/**
+!bases/**/
+!bases/**/.gitkeep
+
 # Caso ainda exista resultado antigo dentro de bot
 bot/resultados/
 

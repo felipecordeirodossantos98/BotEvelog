@@ -70,7 +70,11 @@ def localizar_coluna(df, nome):
     return None
 
 
-def preparar_base_performance(arquivo):
+def preparar_base_performance(
+    arquivo,
+    *,
+    excluir_pendente_coleta: bool = True,
+):
     """
     Aplica exatamente os mesmos filtros do fluxo e também preserva as
     linhas originais para uma eventual planilha de reimportação.
@@ -133,7 +137,7 @@ def preparar_base_performance(arquivo):
                 "A planilha precisa possuir a coluna REMESSA."
             )
 
-        if coluna_status is not None:
+        if coluna_status is not None and excluir_pendente_coleta:
             status = (
                 df[coluna_status]
                 .fillna("")
@@ -571,11 +575,13 @@ def executar_extracao(
     log=lambda msg: None,
     *,
     pasta_destino: str | Path | None = None,
+    excluir_pendente_coleta: bool = True,
 ):
     validar_env()
 
     base_preparada, coluna_codigo = preparar_base_performance(
-        arquivo
+        arquivo,
+        excluir_pendente_coleta=excluir_pendente_coleta,
     )
 
     modo_data = (
