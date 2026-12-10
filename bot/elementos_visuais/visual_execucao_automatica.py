@@ -212,8 +212,14 @@ def _exportar_registro_tickets(
     if coluna_cte not in base.columns:
         base[coluna_cte] = ""
 
-    base["__cte_normalizado__"] = base[coluna_cte].map(_normalizar_cte)
-    chaves = pd.DataFrame({"__cte_normalizado__": ctes})
+    # Series vazias podem manter dtype float64 após map(); normalize os dois
+    # lados explicitamente para que o merge também funcione sem CTEs registrados.
+    base["__cte_normalizado__"] = (
+        base[coluna_cte].map(_normalizar_cte).astype("string")
+    )
+    chaves = pd.DataFrame(
+        {"__cte_normalizado__": pd.Series(ctes, dtype="string")}
+    )
     resultado = chaves.merge(base, on="__cte_normalizado__", how="left")
     if coluna_cte in resultado:
         resultado[coluna_cte] = resultado[coluna_cte].where(

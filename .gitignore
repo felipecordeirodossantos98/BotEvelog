@@ -77,3 +77,4 @@ bot/**/chromium/
 # Playwright
 playwright-report/
 test-results/
+.agents/skills/developing-with-streamlit
