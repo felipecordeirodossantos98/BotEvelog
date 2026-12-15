@@ -1,3 +1,4 @@
+import asyncio
 import re
 from datetime import datetime
 from pathlib import Path
@@ -10,9 +11,14 @@ from playwright.sync_api import (
     Error as PlaywrightError,
     sync_playwright,
 )
+from playwright.async_api import (
+    TimeoutError as AsyncPlaywrightTimeoutError,
+    async_playwright,
+)
 
 from servicos.fraction import (
     executar_com_retentativas_fraction,
+    login_fraction,
     recuperar_sessao_fraction,
 )
 from utils.arquivos import salvar_planilha_reimportacao
@@ -189,17 +195,7 @@ def criar_pasta_execucao(pasta_destino: str | Path | None = None):
 
 
 def fazer_login(page):
-    page.goto(URL_FRACTION, wait_until="domcontentloaded")
-
-    page.get_by_role("textbox", name="Usuário").fill(FRACTION_USER)
-    page.get_by_role("textbox", name="Senha").fill(FRACTION_PASSWORD)
-    page.get_by_role("button", name="Login").click()
-
-    # Aguarda a tela pós-login.
-    page.get_by_role("link", name="Consultas").wait_for(
-        state="visible",
-        timeout=120000,
-    )
+    login_fraction(page, FRACTION_USER, FRACTION_PASSWORD, lambda _: None)
 
 
 def navegar_para_consulta(page):
@@ -244,6 +240,173 @@ def processar_lote(page, codigos, numero_lote, pasta_bases):
     download.save_as(caminho)
 
     return caminho
+
+
+async def _login_fraction_async(page, log):
+    await page.goto(URL_FRACTION, wait_until="domcontentloaded", timeout=120_000)
+    campo_usuario = page.get_by_role("textbox", name="Usuário", exact=True)
+    await page.wait_for_function(
+        """() => {
+            const visivel = (e) => e.getClientRects().length > 0 &&
+                getComputedStyle(e).visibility !== 'hidden' &&
+                getComputedStyle(e).display !== 'none';
+            const texto = document.body?.innerText || '';
+            const consultas = Array.from(
+                document.querySelectorAll('a, [role="link"]')
+            ).some((e) => e.innerText.replace(/\\s+/g, ' ').trim() === 'Consultas'
+                && visivel(e));
+            const login = Array.from(document.querySelectorAll('input'))
+                .some((e) => visivel(e) && (
+                    e.getAttribute('aria-label') === 'Usuário' ||
+                    e.getAttribute('placeholder') === 'Usuário' ||
+                    Array.from(e.labels || []).some(
+                        (label) => label.innerText.trim() === 'Usuário'
+                    )
+                ));
+            return consultas || login || texto.includes('Login ou senha inválidos.');
+        }""",
+        timeout=60_000,
+    )
+
+    if not await campo_usuario.is_visible():
+        erro_login = page.get_by_text("Login ou senha inválidos.", exact=True).first
+        if await erro_login.is_visible():
+            raise RuntimeError(
+                "O Fraction recusou o login. Confira FRACTION_USER e "
+                "FRACTION_PASSWORD no arquivo bot/.env."
+            )
+        try:
+            await page.get_by_role("link", name="Consultas", exact=True).wait_for(
+                state="visible", timeout=15_000
+            )
+        except AsyncPlaywrightTimeoutError as erro:
+            raise RuntimeError(
+                "A guia do Fraction não exibiu o formulário de login nem o menu "
+                f"Consultas. URL atual: {page.url}."
+            ) from erro
+        log("Sessão compartilhada do Fraction já autenticada.")
+        return
+    await campo_usuario.fill(FRACTION_USER)
+    await page.get_by_role("textbox", name="Senha", exact=True).fill(FRACTION_PASSWORD)
+    await page.get_by_role("button", name="Login", exact=True).click()
+    try:
+        await page.wait_for_function(
+            """() => {
+                const texto = document.body?.innerText || '';
+                if (texto.includes('Login ou senha inválidos.')) return true;
+                const visivel = (e) => e.getClientRects().length > 0 &&
+                    getComputedStyle(e).visibility !== 'hidden' &&
+                    getComputedStyle(e).display !== 'none';
+                return Array.from(document.querySelectorAll('a, [role="link"]'))
+                    .some((e) => e.innerText.replace(/\\s+/g, ' ').trim() === 'Consultas'
+                        && visivel(e));
+            }""",
+            timeout=120_000,
+        )
+    except AsyncPlaywrightTimeoutError as erro:
+        raise RuntimeError(
+            "O Fraction não concluiu o login nem exibiu o menu Consultas. "
+            f"URL atual: {page.url}."
+        ) from erro
+
+    erro_login = page.get_by_text("Login ou senha inválidos.", exact=True).first
+    if await erro_login.is_visible():
+        raise RuntimeError(
+            "O Fraction recusou o login. Confira FRACTION_USER e "
+            "FRACTION_PASSWORD no arquivo bot/.env."
+        )
+    log("Login no Fraction concluído.")
+
+
+async def _processar_lote_async(page, codigos, numero_lote, pasta_bases):
+    await page.get_by_role("link", name="Consultas", exact=True).click()
+    await page.get_by_role("link", name="Consulta Geral", exact=True).click()
+    campo = page.locator('[id="frmConsulta:cte"]')
+    await campo.wait_for(state="visible", timeout=120_000)
+    await campo.fill("\n".join(codigos))
+    await page.get_by_role("button", name="Processar", exact=True).click()
+    exportador = page.locator('[id="formConsultaData:id_exportar_excel"]')
+    await exportador.wait_for(state="visible", timeout=240_000)
+
+    inicio_linha = 2 + (numero_lote - 1) * LIMITE_POR_CONSULTA
+    fim_linha = inicio_linha + len(codigos) - 1
+    inicio_nome = f"{inicio_linha:02d}" if numero_lote == 1 else str(inicio_linha)
+    caminho = pasta_bases / f"{inicio_nome}_a_{fim_linha}.xlsx"
+    async with page.expect_download(timeout=240_000) as download_info:
+        await exportador.click()
+    download = await download_info.value
+    await download.save_as(caminho)
+    return caminho
+
+
+async def _processar_lotes_em_uma_janela(
+    lotes, numeros_lotes, pasta_bases, quantidade_sessoes, log
+):
+    """Roda lotes em guias concorrentes dentro de um único Chromium."""
+    resultados: dict[int, Path] = {}
+    falhas: dict[int, Exception] = {}
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(headless=HEADLESS)
+        context = await browser.new_context(accept_downloads=True)
+        try:
+            paginas = [await context.new_page() for _ in range(quantidade_sessoes)]
+            log(
+                f"Uma janela Fraction aberta com {len(paginas)} guias de consulta."
+            )
+            # As guias reutilizam o mesmo contexto Chromium; verificamos a
+            # autenticação em cada uma para não aguardar Consultas numa tela
+            # de login que não recebeu sessão válida.
+            await _login_fraction_async(paginas[0], log)
+            for pagina in paginas[1:]:
+                await _login_fraction_async(pagina, log)
+
+            async def worker(indice, codigos, numero_lote):
+                pagina = paginas[indice]
+                ultimo_erro = None
+                for ciclo in range(1, MAX_CICLOS_SESSAO_POR_LOTE + 1):
+                    try:
+                        caminho = await _processar_lote_async(
+                            pagina, codigos, numero_lote, pasta_bases
+                        )
+                        resultados[numero_lote] = caminho
+                        log(f"Lote {numero_lote} salvo em: {caminho}")
+                        return
+                    except Exception as erro:
+                        ultimo_erro = erro
+                        log(
+                            f"Lote {numero_lote}: ciclo {ciclo}/"
+                            f"{MAX_CICLOS_SESSAO_POR_LOTE} falhou: "
+                            f"{type(erro).__name__}: {erro}"
+                        )
+                        if ciclo < MAX_CICLOS_SESSAO_POR_LOTE:
+                            await pagina.goto(
+                                URL_FRACTION,
+                                wait_until="domcontentloaded",
+                                timeout=120_000,
+                            )
+                            try:
+                                await pagina.get_by_role(
+                                    "link", name="Consultas"
+                                ).wait_for(state="visible", timeout=5_000)
+                            except Exception:
+                                await _login_fraction_async(pagina, log)
+                falhas[numero_lote] = RuntimeError(
+                    f"Lote {numero_lote}: falha após as tentativas de recuperação. "
+                    f"Último erro: {ultimo_erro}"
+                )
+
+            await asyncio.gather(
+                *(
+                    worker(indice, lote, numero_lote)
+                    for indice, (lote, numero_lote) in enumerate(
+                        zip(lotes, numeros_lotes)
+                    )
+                )
+            )
+        finally:
+            await context.close()
+            await browser.close()
+    return resultados, falhas
 
 
 def _processar_lote_com_sessao(codigos, numero_lote, pasta_bases, log):
@@ -623,28 +786,22 @@ def executar_extracao(
             with lock_log:
                 log(mensagem)
 
-        resultados_por_lote = {}
-        with ThreadPoolExecutor(max_workers=quantidade_sessoes) as executor:
-            futuros = {
-                executor.submit(
-                    _processar_lote_com_sessao,
-                    lote,
-                    numero_lote,
-                    pasta_bases,
-                    log_concorrente,
-                ): (numero_lote, lote)
-                for numero_lote, lote in enumerate(lotes, start=1)
-            }
-            for futuro in as_completed(futuros):
-                numero_lote, lote = futuros[futuro]
-                try:
-                    resultados_por_lote[numero_lote] = futuro.result()
-                except Exception as erro:
-                    codigos_falhos.update(lote)
-                    log_concorrente(
-                        f"Lote {numero_lote}: falha definitiva após as "
-                        f"recuperações: {type(erro).__name__}: {erro}"
-                    )
+        numeros_lotes = list(range(1, len(lotes) + 1))
+        resultados_por_lote, falhas_por_lote = asyncio.run(
+            _processar_lotes_em_uma_janela(
+                lotes,
+                numeros_lotes,
+                pasta_bases,
+                quantidade_sessoes,
+                log_concorrente,
+            )
+        )
+        for numero_lote, erro in falhas_por_lote.items():
+            codigos_falhos.update(lotes[numero_lote - 1])
+            log_concorrente(
+                f"Lote {numero_lote}: falha definitiva após as recuperações: "
+                f"{type(erro).__name__}: {erro}"
+            )
 
         arquivos_bases = [
             resultados_por_lote[numero]

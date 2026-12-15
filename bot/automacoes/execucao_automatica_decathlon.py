@@ -13,6 +13,9 @@ from automacoes.abertura_tickets_busca import (
     carregar_planilha_abertura_busca,
     executar_automacao as executar_abertura_buscas,
 )
+from automacoes.abertura_tickets_atraso import (
+    executar_automacao as executar_abertura_atrasos,
+)
 from automacoes.baixar_relatorios_performance import executar_extracao
 from automacoes.jadlog_pulse_teste import executar_teste_jadlog_pulse
 from utils.config import BASE_DECATHLON, RESULTADOS_JADLOG_PULSE
@@ -64,6 +67,7 @@ def executar_ciclo_decathlon(
     log: Callable[[str], None] = print,
     solicitar_token: Callable[[], str] = lambda: input("Token Jadlog Pulse: ").strip(),
     atualizar_progresso: Callable[[str, int, int], None] | None = None,
+    ctes_forcados: list[str] | set[str] | None = None,
 ) -> tuple[pd.DataFrame, Path]:
     """Baixa o Pulse, reconcilia a janela de sete dias, atualiza a base toda e abre buscas."""
     caminho_base = BASE_DECATHLON / "base_decathlon.xlsx"
@@ -269,11 +273,34 @@ def executar_ciclo_decathlon(
     def progresso_buscas(fase: str, atual: int, total: int) -> None:
         progresso(f"BUSCAS_{fase}", atual, total)
 
+    def executar_atrasos_antes_atualizacao_geral() -> None:
+        progresso("ABERTURA_ATRASOS", 0, 1)
+        log("Executando abertura de tickets de atraso antes da atualização geral de tickets.")
+
+        def progresso_atrasos(fase: str, atual: int, total: int) -> None:
+            progresso(f"ATRASOS_{fase}", atual, total)
+
+        try:
+            _resultado_atrasos, caminho_atrasos = executar_abertura_atrasos(
+                log=log,
+                atualizar_progresso=progresso_atrasos,
+                caminho_base=caminho_base,
+            )
+            log(f"Relatório da abertura de tickets de atraso: {caminho_atrasos}")
+        except Exception as erro:
+            log(
+                "Não foi possível concluir a abertura de tickets de atraso; "
+                "o ciclo continuará para atualizar os tickets gerais: "
+                f"{type(erro).__name__}: {erro}"
+            )
+
     resultado_buscas, caminho_resultado = executar_abertura_buscas(
         tabela_buscas,
         log,
         atualizar_progresso=progresso_buscas,
         cliente="Decathlon",
+        ctes_forcados=ctes_forcados,
+        antes_atualizacao_geral=executar_atrasos_antes_atualizacao_geral,
     )
     log(f"Relatório da abertura de buscas: {caminho_resultado}")
     progresso("CONCLUIDO", 1, 1)

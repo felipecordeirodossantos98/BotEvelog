@@ -167,6 +167,8 @@ def _preparar_fila_elegivel(
             return pd.NaT
 
     fila["Dt Evento normalizada"] = fila["Dt Evento"].map(analisar_data)
+    # O dia do evento conta como dia zero; o limite vence após terminar
+    # o último dia completo do prazo.
     fila["Dias sem movimentação"] = fila["Dt Evento normalizada"].map(
         lambda evento: (hoje - evento.date()).days if pd.notna(evento) else pd.NA
     )
@@ -175,7 +177,7 @@ def _preparar_fila_elegivel(
             linha["Status normalizado"] in STATUS_ELEGIVEIS
             and pd.notna(linha["Limite UF (dias)"])
             and pd.notna(linha["Dias sem movimentação"])
-            and linha["Dias sem movimentação"] >= linha["Limite UF (dias)"]
+            and linha["Dias sem movimentação"] > linha["Limite UF (dias)"]
         ),
         axis=1,
     )

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -9,6 +10,7 @@ from typing import Callable, BinaryIO
 
 from openpyxl import load_workbook
 from playwright.sync_api import sync_playwright
+from playwright.async_api import async_playwright
 
 
 from servicos.fraction import (
@@ -25,6 +27,7 @@ from utils.config import (
     FRACTION_USER,
     HEADLESS,
     SLOW_MO_MS,
+    URL_FRACTION,
     variaveis_faltantes,
 )
 
@@ -136,6 +139,140 @@ def consultar_tomador_cte(page, cte: str, log: Callable[[str], None]) -> str:
         )
     log(f"CTE {cte}: Tomador localizado: {tomador}")
     return tomador
+
+
+async def _login_fraction_compartilhado_async(page, log) -> None:
+    await page.goto(URL_FRACTION, wait_until="domcontentloaded", timeout=120_000)
+    usuario = page.get_by_role("textbox", name="Usuário")
+    try:
+        await usuario.wait_for(state="visible", timeout=5_000)
+    except Exception:
+        await page.get_by_role("link", name="Consultas").wait_for(state="visible", timeout=120_000)
+        return
+    await usuario.fill(FRACTION_USER)
+    await page.get_by_role("textbox", name="Senha").fill(FRACTION_PASSWORD)
+    await page.get_by_role("button", name="Login").click()
+    await page.get_by_role("link", name="Consultas").wait_for(state="visible", timeout=120_000)
+    erro = page.get_by_text("Login ou senha inválidos.", exact=True)
+    if await erro.count() and await erro.first.is_visible():
+        raise CredenciaisFractionInvalidasError("O Fraction recusou o usuário ou a senha.")
+    log("Login no Fraction concluído.")
+
+
+async def _consultar_tomador_async(page, cte: str, log) -> str:
+    campo = page.locator('[id="frmPesquisa:cte"]')
+    if not await campo.is_visible():
+        await page.get_by_role("link", name="Consultas").click()
+        await page.get_by_role("link", name="Pesquisar").click()
+    await campo.wait_for(state="visible", timeout=30_000)
+    await campo.fill(cte)
+    await page.get_by_role("button", name="Processar").click()
+    log(f"CTE {cte}: pesquisa enviada.")
+    await page.wait_for_function(
+        """cte => {
+            const texto = (document.body?.innerText || "").normalize("NFD")
+                .replace(/[\\u0300-\\u036f]/g, "").toUpperCase();
+            const esperado = String(cte).replace(/\\D/g, "");
+            const resultado = new RegExp("CONHECIMENTO\\\\s*:\\\\s*" + esperado + "(?=\\\\D|$)");
+            const visivel = e => e.getClientRects().length > 0 &&
+                getComputedStyle(e).visibility !== "hidden" && getComputedStyle(e).display !== "none";
+            const carregando = Array.from(document.querySelectorAll("body *"))
+                .some(e => e.children.length === 0 && e.innerText?.trim().includes("Carregando") && visivel(e));
+            const ajax = window.jQuery && window.jQuery.active > 0;
+            const fila = window.PrimeFaces?.ajax?.Queue;
+            const filaVazia = !fila || typeof fila.isEmpty !== "function" || fila.isEmpty();
+            const ocupado = Array.from(document.querySelectorAll('[aria-busy="true"]')).some(visivel);
+            return !carregando && !ajax && filaVazia && !ocupado &&
+                resultado.test(texto) && /TOMADOR\\s*:/i.test(texto);
+        }""",
+        arg=cte,
+        timeout=90_000,
+        polling=300,
+    )
+    texto = await page.locator("body").inner_text()
+    cte_retornado = ""
+    marcador = page.get_by_text("Conhecimento:", exact=False).first
+    for nivel in range(7):
+        elemento = marcador if nivel == 0 else marcador.locator("xpath=" + "/.." * nivel)
+        try:
+            trecho = await elemento.inner_text(timeout=3_000)
+        except Exception:
+            continue
+        match = re.search(r"Conhecimento\s*:\s*(\d+)", trecho, flags=re.IGNORECASE)
+        if match:
+            cte_retornado = normalizar_cte(match.group(1))
+            break
+    if cte_retornado != cte:
+        raise RuntimeError(f"O Fraction exibiu o CTE {cte_retornado}, mas foi solicitado {cte}.")
+    match = re.search(r"Tomador\s*:\s*([^\r\n]+)", texto, flags=re.IGNORECASE)
+    tomador = " ".join(match.group(1).split()) if match else ""
+    if not tomador:
+        raise RuntimeError(f"O Fraction retornou o CTE {cte}, mas o Tomador veio vazio.")
+    log(f"CTE {cte}: Tomador localizado: {tomador}")
+    return tomador
+
+
+async def _consultar_tomadores_em_uma_janela(
+    ctes, quantidade_sessoes, log, mostrar_navegador, progresso
+):
+    tomadores: dict[str, str] = {}
+    erros: list[Exception] = []
+    async with async_playwright() as playwright:
+        browser = await playwright.chromium.launch(
+            headless=HEADLESS and not mostrar_navegador,
+            slow_mo=SLOW_MO_MS,
+        )
+        context = await browser.new_context()
+        try:
+            paginas = [await context.new_page() for _ in range(quantidade_sessoes)]
+            log(f"Fraction aberto em uma janela com {len(paginas)} guias para consulta.")
+            await _login_fraction_compartilhado_async(paginas[0], log)
+            for pagina in paginas[1:]:
+                await pagina.goto(URL_FRACTION, wait_until="domcontentloaded", timeout=120_000)
+                await pagina.get_by_role("link", name="Consultas").wait_for(state="visible", timeout=120_000)
+
+            lotes = [ctes[indice::quantidade_sessoes] for indice in range(quantidade_sessoes)]
+            concluido = 0
+            lock_progresso = asyncio.Lock()
+
+            async def worker(indice, lote):
+                nonlocal concluido
+                pagina = paginas[indice]
+                for cte in lote:
+                    ultimo_erro = None
+                    for tentativa in range(1, 4):
+                        try:
+                            log(f"[Guia {indice + 1}] Consultando CTE {cte}.")
+                            valor = await _consultar_tomador_async(pagina, cte, log)
+                            tomadores[cte] = valor
+                            ultimo_erro = None
+                            break
+                        except CredenciaisFractionInvalidasError:
+                            raise
+                        except Exception as erro:
+                            ultimo_erro = erro
+                            log(f"[Guia {indice + 1}] CTE {cte}, tentativa {tentativa}/3: {type(erro).__name__}: {erro}")
+                            if tentativa < 3:
+                                await pagina.goto(URL_FRACTION, wait_until="domcontentloaded", timeout=120_000)
+                                try:
+                                    await pagina.get_by_role("link", name="Consultas").wait_for(state="visible", timeout=5_000)
+                                except Exception:
+                                    await _login_fraction_compartilhado_async(pagina, log)
+                    if ultimo_erro:
+                        erros.append(RuntimeError(f"CTE {cte}: {ultimo_erro}"))
+                        return
+                    async with lock_progresso:
+                        concluido += 1
+                        if progresso:
+                            progresso(concluido, len(ctes))
+
+            await asyncio.gather(*(worker(indice, lote) for indice, lote in enumerate(lotes)))
+        finally:
+            await context.close()
+            await browser.close()
+    if erros:
+        raise RuntimeError("A consulta foi interrompida: " + "; ".join(map(str, erros)))
+    return tomadores
 
 
 def enriquecer_planilha_tomador(
@@ -361,12 +498,25 @@ def enriquecer_planilha_tomador(
     log_seguro(
         f"Iniciando {len(ctes)} CTE(s) em {quantidade_sessoes} sessão(ões) independentes."
     )
-    with ThreadPoolExecutor(max_workers=quantidade_sessoes) as executor:
-        futuros = [
-            executor.submit(consultar_lote, indice + 1, lote)
-            for indice, lote in enumerate(lotes)
-        ]
-        for futuro in as_completed(futuros):
+    if quantidade_sessoes > 1:
+        log_seguro(
+            f"Executando {len(ctes)} consultas em {quantidade_sessoes} guias "
+            "concorrentes de uma única janela Fraction."
+        )
+        tomadores.update(
+            asyncio.run(
+                _consultar_tomadores_em_uma_janela(
+                    ctes,
+                    quantidade_sessoes,
+                    log_seguro,
+                    mostrar_navegador,
+                    progresso,
+                )
+            )
+        )
+    else:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            futuro = executor.submit(consultar_lote, 1, lotes[0])
             futuro.result()
 
     ctes_sem_tomador = [cte for cte in ctes if not tomadores.get(cte, "").strip()]

@@ -154,13 +154,8 @@ def renderizar_abertura_tickets_busca(arquivo) -> None:
 
     thread = st.session_state.get(SESSION_KEYS["thread"])
     rodando = thread is not None and thread.is_alive()
-    if st.button(
-        "Iniciar abertura de tickets",
-        type="primary",
-        width=LARGURA_BOTAO,
-        disabled=bool(faltantes) or bool(erro_arquivo) or df is None or rodando,
-        key="visual_abertura_tickets_busca_iniciar",
-    ):
+
+    def iniciar(df_execucao) -> None:
         estado = {
             "fase": "INICIANDO",
             "fase_progresso": "Preparando",
@@ -178,12 +173,21 @@ def renderizar_abertura_tickets_busca(arquivo) -> None:
         log_execucao("Execução iniciada pela interface.")
         thread = threading.Thread(
             target=_worker,
-            args=(df.copy(), estado, log_execucao, cliente),
+            args=(df_execucao.copy(), estado, log_execucao, cliente),
             daemon=True,
         )
         st.session_state[SESSION_KEYS["estado"]] = estado
         st.session_state[SESSION_KEYS["thread"]] = thread
         thread.start()
         st.rerun()
+
+    if st.button(
+        "Iniciar abertura de tickets",
+        type="secondary",
+        width=LARGURA_BOTAO,
+        disabled=bool(faltantes) or bool(erro_arquivo) or df is None or rodando,
+        key="visual_abertura_tickets_busca_iniciar",
+    ):
+        iniciar(df)
 
     _mostrar_painel_execucao()

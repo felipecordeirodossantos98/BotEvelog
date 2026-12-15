@@ -18,6 +18,9 @@ from utils.config import (
     URL_JADLOG_PULSE,
 )
 
+TIMEOUT_DOWNLOAD_PULSE_MS = 300_000
+TIMEOUT_CLIQUE_DOWNLOAD_PULSE_MS = 60_000
+
 
 def _preparar_perfil_pulse(log: Callable[[str], None]) -> None:
     """Recusa perfil em uso e remove somente links de lock comprovadamente órfãos."""
@@ -158,19 +161,65 @@ def executar_teste_jadlog_pulse(
                     botao_verificar = pagina.get_by_role(
                         "button", name="Verificar", exact=True
                     )
-                    if botao_verificar.is_visible():
-                        botao_verificar.click()
-                    log("Token enviado; aguardando autenticação.")
-
                     try:
                         pagina.wait_for_function(
-                            "!location.pathname.includes('verify-otp')",
+                            """() => {
+                                if (!location.pathname.includes('verify-otp')) {
+                                    return true;
+                                }
+                                const botao = Array.from(
+                                    document.querySelectorAll('button')
+                                ).find((item) =>
+                                    item.getAttribute('aria-label') === 'Verificar'
+                                );
+                                return Boolean(botao && !botao.disabled);
+                            }""",
                             timeout=60_000,
                         )
                     except PlaywrightTimeoutError as erro:
                         raise RuntimeError(
-                            "O Jadlog Pulse não aceitou o token ou não concluiu a autenticação."
+                            "O Jadlog Pulse não habilitou a verificação do token nem "
+                            "concluiu a autenticação."
                         ) from erro
+
+                    # Algumas versões do Pulse enviam o código assim que o
+                    # último dígito é preenchido. Nesse caso, a tela OTP pode
+                    # navegar para o dashboard enquanto o botão fica disabled;
+                    # só clicamos quando ainda estamos na tela e ele está ativo.
+                    if "verify-otp" in pagina.url:
+                        botao_verificar = pagina.get_by_role(
+                            "button", name="Verificar", exact=True
+                        )
+                        if botao_verificar.is_enabled():
+                            try:
+                                botao_verificar.click(timeout=10_000)
+                                log("Token enviado pelo botão Verificar.")
+                            except PlaywrightTimeoutError:
+                                # O preenchimento pode disparar o envio entre
+                                # is_enabled() e click(), removendo o botão.
+                                if "verify-otp" in pagina.url:
+                                    raise
+                                log(
+                                    "O Pulse enviou o token automaticamente "
+                                    "durante a tentativa de clique."
+                                )
+                        else:
+                            log(
+                                "O Pulse já está processando o token; "
+                                "aguardando a navegação automática."
+                            )
+
+                        try:
+                            pagina.wait_for_function(
+                                "!location.pathname.includes('verify-otp')",
+                                timeout=60_000,
+                            )
+                        except PlaywrightTimeoutError as erro:
+                            raise RuntimeError(
+                                "O Jadlog Pulse não aceitou o token ou não concluiu "
+                                "a autenticação."
+                            ) from erro
+                    log("Token aceito; autenticação concluída.")
 
                 try:
                     campo_usuario.wait_for(state="hidden", timeout=45_000)
@@ -180,6 +229,17 @@ def executar_teste_jadlog_pulse(
                     ) from erro
 
             log(f"Sessão autenticada. Página atual: {pagina.url}")
+            botao_fechar_chat = pagina.locator(
+                ".woot-elements--right.woot-widget-bubble.woot--close"
+            )
+            try:
+                botao_fechar_chat.wait_for(state="visible", timeout=2_000)
+            except PlaywrightTimeoutError:
+                pass
+            else:
+                botao_fechar_chat.click(timeout=5_000)
+                log("Widget de atendimento do Pulse fechado antes do aviso.")
+
             botao_entendi = pagina.get_by_role(
                 "button", name="Entendi", exact=True
             )
@@ -190,6 +250,14 @@ def executar_teste_jadlog_pulse(
             else:
                 botao_entendi.click()
                 log("Aviso de boas-vindas fechado.")
+
+            try:
+                botao_fechar_chat.wait_for(state="visible", timeout=2_000)
+            except PlaywrightTimeoutError:
+                pass
+            else:
+                botao_fechar_chat.click(timeout=5_000)
+                log("Widget de atendimento do Pulse fechado após o aviso.")
 
             seletor_empresa = pagina.get_by_role(
                 "combobox", name="Buscar empresa ou grupo...", exact=True
@@ -202,9 +270,79 @@ def executar_teste_jadlog_pulse(
             botoes_sem_texto = pagina.get_by_role("button").filter(
                 has_text=re.compile(r"^$")
             )
-            with pagina.expect_download(timeout=120_000) as download_info:
-                botoes_sem_texto.nth(5).click()
-            download = download_info.value
+            total_botoes_sem_texto = botoes_sem_texto.count()
+            log(
+                f"Botões sem texto encontrados no Pulse: {total_botoes_sem_texto}."
+            )
+
+            tentativas_download = [
+                (
+                    "seletor .absolute.top-2 > .p-button",
+                    pagina.locator(".absolute.top-2 > .p-button").first,
+                )
+            ]
+            if total_botoes_sem_texto > 5:
+                botao_indice = botoes_sem_texto.nth(5)
+                resumo_botao = botao_indice.evaluate(
+                    "elemento => ({ariaLabel: elemento.getAttribute('aria-label'), "
+                    "title: elemento.getAttribute('title'), "
+                    "classe: elemento.className})"
+                )
+                eh_widget_chat = (
+                    "woot" in str(resumo_botao.get("classe", "")).lower()
+                    or str(resumo_botao.get("title", "")).lower()
+                    == "open chat window"
+                )
+                if eh_widget_chat:
+                    log(
+                        "O botão sem texto de índice 5 é o chat do Pulse; "
+                        "não será clicado como botão de download."
+                    )
+                else:
+                    log(
+                        "Alvo alternativo de download (índice 5): "
+                        f"{resumo_botao}."
+                    )
+                    tentativas_download.append(
+                        (
+                            "botão sem texto, índice 5",
+                            botao_indice,
+                        )
+                    )
+            else:
+                log(
+                    "O botão sem texto de índice 5 não está disponível; "
+                    "o seletor .absolute.top-2 > .p-button será usado."
+                )
+
+            download = None
+            erros_download = []
+            for descricao, botao in tentativas_download:
+                log(
+                    f"Tentando baixar pelo {descricao}; aguardarei até 5 minutos."
+                )
+                try:
+                    with pagina.expect_download(
+                        timeout=TIMEOUT_DOWNLOAD_PULSE_MS
+                    ) as download_info:
+                        botao.click(timeout=TIMEOUT_CLIQUE_DOWNLOAD_PULSE_MS)
+                    download = download_info.value
+                    log(f"Download iniciado pelo {descricao}.")
+                    break
+                except PlaywrightTimeoutError as erro:
+                    erros_download.append(f"{descricao}: {erro}")
+                    log(
+                        f"O {descricao} não iniciou o download; "
+                        "tentando a próxima forma."
+                    )
+
+            if download is None:
+                detalhes = " | ".join(erros_download)
+                raise RuntimeError(
+                    "Nenhum dos dois botões do Jadlog Pulse iniciou o download "
+                    f"após as tentativas. URL atual: {pagina.url}. Detalhes: {detalhes}"
+                )
+
             destino = RESULTADOS_JADLOG_PULSE / download.suggested_filename
             download.save_as(destino)
             log(f"Download salvo em: {destino}")

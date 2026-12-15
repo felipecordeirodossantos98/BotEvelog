@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 from html import escape
 import json
+import re
 import threading
 import time
 from datetime import datetime, timedelta
@@ -19,6 +20,11 @@ from utils.config import (
     ARQUIVO_REGISTRO_OBSERVACOES_TICKETS_BUSCA,
     ARQUIVO_REGISTRO_PESQUISAS_TICKETS_BUSCA,
     ARQUIVO_REGISTRO_TICKETS_BUSCA,
+    ARQUIVO_REGISTRO_CRIACOES_SEM_ID_TICKETS_ATRASO,
+    ARQUIVO_REGISTRO_CTES_SEM_UNIDADE_ATRASO,
+    ARQUIVO_REGISTRO_OBSERVACOES_TICKETS_ATRASO,
+    ARQUIVO_REGISTRO_PESQUISAS_TICKETS_ATRASO,
+    ARQUIVO_REGISTRO_TICKETS_ATRASO,
     ARQUIVO_AGENDAMENTO_DECATHLON,
     BASE_DECATHLON,
     PLANILHA_TICKETS_ABERTOS_DECATHLON,
@@ -92,7 +98,10 @@ def _novo_estado_ciclo() -> dict:
     }
 
 
-def _iniciar_execucao_ciclo_decathlon(origem: str) -> bool:
+def _iniciar_execucao_ciclo_decathlon(
+    origem: str,
+    ctes_forcados: list[str] | None = None,
+) -> bool:
     with _LOCK_AGENDADOR:
         thread_atual = _AGENDADOR.get("thread_ciclo")
         if thread_atual is not None and thread_atual.is_alive():
@@ -102,6 +111,7 @@ def _iniciar_execucao_ciclo_decathlon(origem: str) -> bool:
         estado["fase"] = "Iniciando"
         estado["inicio"] = datetime.now(_FUSO_HORARIO).isoformat(timespec="seconds")
         estado["origem"] = origem
+        estado["ctes_forcados"] = list(ctes_forcados or [])
         _AGENDADOR["estado_ciclo"] = estado
         _AGENDADOR["ultimo_inicio"] = estado["inicio"]
         _salvar_estado_agendador()
@@ -278,8 +288,8 @@ def _mostrar_card_tickets_abertos() -> None:
         st.markdown("### Tickets abertos — visão geral")
         if not caminho.is_file():
             st.caption(
-                "O painel será preenchido após a primeira coleta. "
-                f"Planilha: {caminho}"
+                "A planilha geral de tickets não está disponível. "
+                "Os indicadores voltarão após uma coleta completa bem-sucedida."
             )
             return
 
@@ -360,6 +370,7 @@ def _iniciar_ciclo_decathlon(estado: dict, log_externo=None) -> None:
             log=log,
             solicitar_token=solicitar_token,
             atualizar_progresso=atualizar_progresso,
+            ctes_forcados=estado.get("ctes_forcados") or None,
         )
         estado["caminho_resultado"] = str(caminho)
         estado["total_resultados"] = len(resultado)
@@ -486,29 +497,78 @@ def renderizar_execucao_automatica() -> None:
             "O ciclo não pode iniciar sem JADLOG_PULSE_USER e "
             "JADLOG_PULSE_PASSWORD configurados."
         )
-    if agendamento_ativo:
+    texto_ctes_forcados = st.session_state.get(
+        "execucao_automatica_ctes_forcados",
+        "",
+    )
+    ctes_forcados = list(dict.fromkeys(re.findall(r"\d+", texto_ctes_forcados)))
+    col_ciclo, col_agendamento, _ = st.columns([1, 1, 4])
+    with col_ciclo:
         if st.button(
-            "Desligar execução contínua",
-            type="secondary",
-            width=LARGURA_BOTAO,
-            key="desligar_execucao_automatica_decathlon",
-            help="Impede o início de novos ciclos automáticos.",
+            "Iniciar ciclo",
+            type="primary",
+            width="stretch",
+            disabled=(
+                ciclo_rodando
+                or not JADLOG_PULSE_USER
+                or not JADLOG_PULSE_PASSWORD
+            ),
+            key="iniciar_ciclo_decathlon",
+            help="Executa uma única vez todas as etapas do ciclo da Decathlon.",
         ):
-            _definir_agendamento_ativo(False)
+            _iniciar_execucao_ciclo_decathlon("iniciado manualmente")
             st.rerun()
-    elif st.button(
-        "Iniciar execução contínua",
-        type="primary",
-        width=LARGURA_BOTAO,
-        disabled=(
-            ciclo_rodando
-            or not JADLOG_PULSE_USER
-            or not JADLOG_PULSE_PASSWORD
-        ),
-        key="iniciar_execucao_automatica_decathlon",
-    ):
-        _definir_agendamento_ativo(True)
-        st.rerun()
+    with col_agendamento:
+        if agendamento_ativo:
+            if st.button(
+                "Desligar execução contínua",
+                type="secondary",
+                width="stretch",
+                key="desligar_execucao_automatica_decathlon",
+                help="Impede o início de novos ciclos automáticos.",
+            ):
+                _definir_agendamento_ativo(False)
+                st.rerun()
+        elif st.button(
+            "Iniciar execução contínua",
+            type="secondary",
+            width="stretch",
+            disabled=(
+                ciclo_rodando
+                or not JADLOG_PULSE_USER
+                or not JADLOG_PULSE_PASSWORD
+            ),
+            key="iniciar_execucao_automatica_decathlon",
+        ):
+            _definir_agendamento_ativo(True)
+            st.rerun()
+
+    coluna_ctes, _ = st.columns([1, 4])
+    with coluna_ctes:
+        st.text_area(
+            "CTEs para incluir na próxima abertura",
+            height=80,
+            placeholder="18143103000000\n18143103000001",
+            key="execucao_automatica_ctes_forcados",
+        )
+        if st.button(
+            "Enviar CTEs e iniciar ciclo",
+            type="secondary",
+            width="stretch",
+            disabled=(
+                ciclo_rodando
+                or not ctes_forcados
+                or not JADLOG_PULSE_USER
+                or not JADLOG_PULSE_PASSWORD
+            ),
+            key="enviar_ctes_forcados_ciclo_decathlon",
+            help="Executa o ciclo completo e inclui esses CTEs na fila de abertura.",
+        ):
+            _iniciar_execucao_ciclo_decathlon(
+                "iniciado manualmente com abertura forçada",
+                ctes_forcados=ctes_forcados,
+            )
+            st.rerun()
 
     _renderizar_ciclo_decathlon()
 
@@ -568,7 +628,7 @@ def renderizar_execucao_automatica() -> None:
                 """,
                 unsafe_allow_html=True,
             )
-            st.markdown("#### Indicadores operacionais")
+            st.markdown("#### Tickets de Busca")
             contagens = (
                 (
                     "Tickets registrados",
@@ -647,6 +707,38 @@ def renderizar_execucao_automatica() -> None:
                         width="content",
                         help=f"Baixar registros: {rotulo}",
                     )
+
+        with st.container(key="tickets_atraso_card"):
+            st.markdown(
+                """
+                <style>
+                .st-key-tickets_atraso_card .ticket-metric-label {
+                    margin: 0 0 0.25rem 0;
+                    color: rgba(250, 250, 250, 0.6);
+                    font-size: 0.875rem;
+                    font-weight: 400;
+                    line-height: 1.25rem;
+                }
+                </style>
+                """,
+                unsafe_allow_html=True,
+            )
+            st.markdown("#### Tickets de atraso")
+            contagens_atraso = (
+                ("Tickets registrados", ARQUIVO_REGISTRO_TICKETS_ATRASO),
+                ("Tickets encontrados na pesquisa", ARQUIVO_REGISTRO_PESQUISAS_TICKETS_ATRASO),
+                ("Observações no Fraction", ARQUIVO_REGISTRO_OBSERVACOES_TICKETS_ATRASO),
+                ("CTEs sem unidade", ARQUIVO_REGISTRO_CTES_SEM_UNIDADE_ATRASO),
+                ("Criações sem ID capturado", ARQUIVO_REGISTRO_CRIACOES_SEM_ID_TICKETS_ATRASO),
+            )
+            colunas_atraso = st.columns(len(contagens_atraso))
+            for coluna, (rotulo, caminho_estado) in zip(colunas_atraso, contagens_atraso):
+                with coluna:
+                    st.markdown(
+                        f'<div class="ticket-metric-label">{escape(rotulo)}</div>',
+                        unsafe_allow_html=True,
+                    )
+                    st.metric(label="", value=f"{_contar_registros(caminho_estado):,}")
 
     estado_agendamento = "ativo" if estado_agendador["ativo"] else "parado"
     agora = datetime.now(_FUSO_HORARIO)
