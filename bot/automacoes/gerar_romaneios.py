@@ -353,6 +353,7 @@ def preparar_tabela_entrada_para_fila(
                 "CTEs por etiqueta": "\n".join(
                     cte_entrada for _, cte_entrada in etiquetas_ctes_recebidos
                 ),
+                "Tomador": _normalizar_valor(linha.get("Tomador", "")),
                 "UF": _normalizar_uf(linha.get("UF", "")),
                 "Cidade": _normalizar_valor(linha.get("Cidade", "")),
                 "Destino": destino,
@@ -376,6 +377,7 @@ def preparar_tabela_entrada_para_fila(
         "CTEs para dar entrada",
         "CTEs para romaneio",
         "CTEs por etiqueta",
+        "Tomador",
         "UF",
         "Cidade",
         "Destino",

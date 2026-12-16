@@ -11,7 +11,7 @@ from pypdf import PdfReader
 
 from automacoes.gerar_ordens_de_coleta_malotes import (
     abrir_solicitacao_coleta,
-    capturar_unidade_coletora,
+    consultar_unidade_coleta_fraction,
     gerar_coleta_e_capturar_ordem,
     localizar_destinatario,
     localizar_remetente,
@@ -536,15 +536,21 @@ def executar_automacao(
                         log(f"Tentativa {tentativa}/{MAX_TENTATIVAS}")
                         abrir_solicitacao_coleta(page, log)
                         preencher_formulario_equipamento(page, item, log)
-                        unidade = capturar_unidade_coletora(page)
-                        email = emails_unidades.get(normalizar_espacos(unidade).upper(), "")
+                        geracao_iniciada = True
+                        ordem = gerar_coleta_e_capturar_ordem(page)
+                        unidade = consultar_unidade_coleta_fraction(
+                            page,
+                            ordem,
+                            log,
+                        )
+                        email = emails_unidades.get(
+                            normalizar_espacos(unidade).upper(),
+                            "",
+                        )
                         if email:
                             log(f"E-mail da unidade: {email}")
                         else:
                             log(f"Aviso: e-mail não encontrado para {unidade}")
-
-                        geracao_iniciada = True
-                        ordem = gerar_coleta_e_capturar_ordem(page)
                         data = datetime.now().strftime("%d/%m/%Y")
                         resultados.append({
                             "DATA": data,

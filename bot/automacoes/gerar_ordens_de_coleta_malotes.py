@@ -19,6 +19,7 @@ from playwright.sync_api import (
 
 from servicos.fraction import (
     fechar_recurso_playwright_seguro,
+    pesquisar_cte_fraction,
     recuperar_pagina_fraction,
 )
 from utils.config import (
@@ -75,7 +76,7 @@ def carregar_emails_unidades() -> dict[str, str]:
     emails: dict[str, str] = {}
 
     for unidade, valores in dados.items():
-        unidade = texto_limpo(unidade)
+        unidade = normalizar_sigla(unidade)
 
         if not unidade:
             continue
@@ -928,59 +929,64 @@ def preencher_formulario(
             f"Modalidade inesperada: {modalidade_exibida}"
         )
 
-def capturar_unidade_coletora(page: Page) -> str:
-    texto_unidade = page.get_by_text(
-        "Unidade coletora",
+def consultar_unidade_coleta_fraction(
+    page: Page,
+    numero_ordem: str,
+    log: Callable[[str], None],
+) -> str:
+    """Pesquisa o número da coleta e lê a unidade na linha COLETA SOLICITADA."""
+    numero_ordem = texto_limpo(numero_ordem)
+    if not numero_ordem:
+        raise ValueError("Número da ordem de coleta não informado.")
+
+    pesquisar_cte_fraction(page, numero_ordem, log)
+    operacoes = page.get_by_role(
+        "gridcell",
+        name="COLETA SOLICITADA",
         exact=True,
-    ).first
-
-    texto_unidade.wait_for(
-        state="visible",
-        timeout=TIMEOUT,
     )
+    operacoes.first.wait_for(state="visible", timeout=TIMEOUT)
 
-    celula = texto_unidade.locator(
-        "xpath=ancestor::td[1]"
-    )
+    unidades: list[str] = []
+    for indice in range(operacoes.count()):
+        celula_operacao = operacoes.nth(indice)
+        linha = celula_operacao.locator(
+            "xpath=ancestor::*[@role='row'][1]"
+        )
+        if linha.count() == 0:
+            linha = celula_operacao.locator("xpath=ancestor::tr[1]")
 
-    texto_completo = celula.inner_text().strip()
-
-    linhas = [
-        linha.strip()
-        for linha in texto_completo.splitlines()
-        if linha.strip()
-        and linha.strip().lower() != "unidade coletora"
-    ]
-
-    if linhas:
-        unidade = " ".join(linhas)
-
-        return re.sub(
-            r"\s+",
-            " ",
-            unidade,
-        ).strip()
-
-    # Alternativa para o caso de o nome estar
-    # em uma célula anterior.
-    celula_anterior = texto_unidade.locator(
-        "xpath=ancestor::td[1]/preceding-sibling::td[1]"
-    )
-
-    if celula_anterior.count() > 0:
-        unidade = celula_anterior.inner_text().strip()
-
+        celulas = linha.get_by_role("gridcell")
+        if celulas.count() == 0:
+            celulas = linha.get_by_role("cell")
+        textos = [
+            " ".join(texto.split())
+            for texto in celulas.all_inner_texts()
+        ]
+        indice_operacao = next(
+            (
+                i
+                for i, texto in enumerate(textos)
+                if texto.strip().casefold() == "coleta solicitada"
+            ),
+            -1,
+        )
+        if indice_operacao <= 0:
+            continue
+        unidade = textos[indice_operacao - 1].strip()
         if unidade:
-            return re.sub(
-                r"\s+",
-                " ",
-                unidade,
-            ).strip()
+            unidades.append(unidade)
 
-    raise RuntimeError(
-        "A Unidade coletora apareceu, "
-        "mas o nome da unidade não foi capturado."
-    )
+    unidades_unicas = list(dict.fromkeys(unidades))
+    if len(unidades_unicas) != 1:
+        raise RuntimeError(
+            f"A consulta da ordem {numero_ordem} encontrou "
+            f"{len(unidades_unicas)} unidade(s) na linha COLETA SOLICITADA."
+        )
+
+    unidade = unidades_unicas[0]
+    log(f"Ordem {numero_ordem}: unidade consultada no Fraction: {unidade}.")
+    return unidade
 
 def gerar_coleta_e_capturar_ordem(page: Page) -> str:
     page.get_by_role(
@@ -1451,47 +1457,6 @@ def executar_automacao(
                         )
 
                         # -----------------------------------------
-                        # UNIDADE COLETORA
-                        # -----------------------------------------
-
-                        log(
-                            "Capturando Unidade coletora..."
-                        )
-
-                        unidade_coletora = (
-                            capturar_unidade_coletora(
-                                page
-                            )
-                        )
-
-                        log(
-                            f"Unidade coletora: "
-                            f"{unidade_coletora}"
-                        )
-
-                        # -----------------------------------------
-                        # E-MAIL DA UNIDADE
-                        # -----------------------------------------
-
-                        email_unidade = (
-                            emails_unidades.get(
-                                unidade_coletora,
-                                "",
-                            )
-                        )
-
-                        if email_unidade:
-                            log(
-                                f"E-mail da unidade: "
-                                f"{email_unidade}"
-                            )
-                        else:
-                            log(
-                                "AVISO: E-mail não encontrado "
-                                f"para {unidade_coletora}"
-                            )
-
-                        # -----------------------------------------
                         # GERAÇÃO DA ORDEM
                         # -----------------------------------------
                         #
@@ -1507,6 +1472,23 @@ def executar_automacao(
                                 page
                             )
                         )
+
+                        unidade_coletora = consultar_unidade_coleta_fraction(
+                            page,
+                            numero_ordem,
+                            log,
+                        )
+                        email_unidade = emails_unidades.get(
+                            normalizar_sigla(unidade_coletora),
+                            "",
+                        )
+                        if email_unidade:
+                            log(f"E-mail da unidade: {email_unidade}")
+                        else:
+                            log(
+                                "AVISO: E-mail não encontrado "
+                                f"para {unidade_coletora}"
+                            )
 
                         data_geracao = (
                             datetime.now().strftime(

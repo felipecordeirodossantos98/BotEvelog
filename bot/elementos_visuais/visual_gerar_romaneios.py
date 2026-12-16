@@ -46,6 +46,7 @@ from utils.interface import (
 from utils.config import (
     ARQUIVO_FILA_ROMANEIOS_EMISSAO,
     ARQUIVO_FILA_ROMANEIOS_ENTRADA,
+    ARQUIVO_FILA_ROMANEIOS_DEVOLUCAO,
     RESULTADOS_ROMANEIOS,
 )
 from utils.logs import criar_logger_execucao
@@ -101,6 +102,7 @@ def _montar_tabela_fila_persistida(
     colunas = (
         ["Rua", "Palete de origem"]
         + COLUNAS_RESULTADO[:3]
+        + ["Tomador"]
         + ["CTEs para romaneio"]
         + COLUNAS_RESULTADO[3:-2]
         + ["UF", "Cidade"]
@@ -169,6 +171,7 @@ def _montar_tabela_fila_persistida(
                 ),
                 "CTE": cte,
                 "ShipmentId": shipment_id,
+                "Tomador": str(primeira_preenchida("tomador") or ""),
                 "Etiquetas do pedido": "\n".join(etiquetas),
                 "Volumes Sistema": volume_sistema,
                 "Volumes Etiquetas": len(etiquetas),
@@ -259,7 +262,11 @@ def _renderizar_atualizacao_fila(
     )
     fila = FilaRomaneiosEmissao(arquivo_fila)
     shipments_finalizados = sincronizar_shipments_finalizados(
-        [ARQUIVO_FILA_ROMANEIOS_EMISSAO, ARQUIVO_FILA_ROMANEIOS_ENTRADA]
+        [
+            ARQUIVO_FILA_ROMANEIOS_EMISSAO,
+            ARQUIVO_FILA_ROMANEIOS_ENTRADA,
+            ARQUIVO_FILA_ROMANEIOS_DEVOLUCAO,
+        ]
     )
     log(
         f"Registro compartilhado: {len(shipments_finalizados)} ShipmentId(s) "
@@ -285,6 +292,7 @@ def _renderizar_atualizacao_fila(
                 [
                     ARQUIVO_FILA_ROMANEIOS_EMISSAO,
                     ARQUIVO_FILA_ROMANEIOS_ENTRADA,
+                    ARQUIVO_FILA_ROMANEIOS_DEVOLUCAO,
                 ]
             )
             log(
@@ -365,6 +373,7 @@ def _renderizar_atualizacao_fila(
                                 [
                                     ARQUIVO_FILA_ROMANEIOS_EMISSAO,
                                     ARQUIVO_FILA_ROMANEIOS_ENTRADA,
+                                    ARQUIVO_FILA_ROMANEIOS_DEVOLUCAO,
                                 ]
                             )
                             log(
@@ -523,12 +532,18 @@ def _renderizar_atualizacao_fila(
 
 def renderizar_gerar_romaneios() -> None:
     sincronizar_shipments_finalizados(
-        [ARQUIVO_FILA_ROMANEIOS_EMISSAO, ARQUIVO_FILA_ROMANEIOS_ENTRADA]
+        [
+            ARQUIVO_FILA_ROMANEIOS_EMISSAO,
+            ARQUIVO_FILA_ROMANEIOS_ENTRADA,
+            ARQUIVO_FILA_ROMANEIOS_DEVOLUCAO,
+        ]
     )
     st.subheader("Gerar romaneios")
     faltantes = avisar_variaveis_faltantes("gerar_romaneios")
     geracao_disponivel = not bool(faltantes)
-    tab_emissao, tab_entrada = st.tabs(["Emissão", "Entrada"])
+    tab_emissao, tab_entrada, tab_devolucao = st.tabs(
+        ["Emissão", "Entrada", "Gerar romaneios de devolução"]
+    )
 
     with tab_emissao:
         faltantes_drive = avisar_variaveis_faltantes("importar_etiquetas_drive")
@@ -555,12 +570,31 @@ def renderizar_gerar_romaneios() -> None:
             mostrar_sincronizacao=False,
         )
 
+    with tab_devolucao:
+        _renderizar_fila_romaneios(
+            "ENTRADA",
+            ARQUIVO_FILA_ROMANEIOS_DEVOLUCAO,
+            "Entrada de devolução",
+            "entrada_devolucao",
+            False,
+            geracao_disponivel,
+            mostrar_sincronizacao=False,
+        )
 
-def _renderizar_atualizacao_fila_entrada(arquivo_fila: Path) -> None:
+
+def _renderizar_atualizacao_fila_entrada(
+    arquivo_fila: Path,
+    sufixo_chave: str,
+) -> None:
+    nome_fila = (
+        "Entrada de devolução"
+        if sufixo_chave == "entrada_devolucao"
+        else "Entrada"
+    )
     atualizar = st.button(
         "Atualizar fila",
         type="primary",
-        key="gerar_romaneios_entrada_atualizar_fila",
+        key=f"gerar_romaneios_{sufixo_chave}_atualizar_fila",
         width=LARGURA_BOTAO,
     )
     if not atualizar:
@@ -570,7 +604,7 @@ def _renderizar_atualizacao_fila_entrada(arquivo_fila: Path) -> None:
     log, _ = criar_logger_execucao(
         "gerar_romaneios",
         log_visual,
-        rotulo="atualizar_fila_entrada",
+        rotulo=f"atualizar_fila_{sufixo_chave}",
     )
     fila = FilaRomaneiosEmissao(arquivo_fila)
     etiquetas_abertas = fila.carregar_etiquetas_abertas()
@@ -589,18 +623,18 @@ def _renderizar_atualizacao_fila_entrada(arquivo_fila: Path) -> None:
         or (pd.notna(linha.get("cte")) and str(linha.get("cte")).strip())
     ))
     if not ctes_abertos:
-        log("Não há CTEs abertos na fila Entrada para atualizar.")
-        st.info("Não há pedidos abertos para atualizar na fila Entrada.")
+        log(f"Não há CTEs abertos na fila {nome_fila} para atualizar.")
+        st.info(f"Não há pedidos abertos na fila {nome_fila}.")
         return
 
     log(
         f"Atualizando UF, Cidade, Destino e Status de {len(ctes_abertos)} "
-        "CTE(s) da fila Entrada pela Performance."
+        f"CTE(s) da fila {nome_fila} pela Performance."
     )
     linhas_abertas = etiquetas_abertas.to_dict(orient="records")
     try:
         with tempfile.TemporaryDirectory(
-            prefix="botevelog_performance_fila_entrada_"
+            prefix=f"botevelog_performance_fila_{sufixo_chave}_"
         ) as diretorio_temporario:
             with st.spinner(
                 f"Atualizando dados de {len(ctes_abertos)} CTE(s) pela Performance..."
@@ -635,10 +669,10 @@ def _renderizar_atualizacao_fila_entrada(arquivo_fila: Path) -> None:
                 )
     except Exception as erro:
         log(
-            f"Falha ao atualizar a fila Entrada pela Performance: "
+            f"Falha ao atualizar a fila {nome_fila} pela Performance: "
             f"{type(erro).__name__}: {erro}"
         )
-        error(f"Não foi possível atualizar a fila Entrada: {erro}")
+        error(f"Não foi possível atualizar a fila {nome_fila}: {erro}")
         return
 
     shipments_finalizados = 0
@@ -651,7 +685,11 @@ def _renderizar_atualizacao_fila_entrada(arquivo_fila: Path) -> None:
         registrar_shipments_finalizados(shipments_transferidos)
         shipments_finalizados = len(shipments_transferidos)
         sincronizar_shipments_finalizados(
-            [ARQUIVO_FILA_ROMANEIOS_EMISSAO, ARQUIVO_FILA_ROMANEIOS_ENTRADA]
+            [
+                ARQUIVO_FILA_ROMANEIOS_EMISSAO,
+                ARQUIVO_FILA_ROMANEIOS_ENTRADA,
+                ARQUIVO_FILA_ROMANEIOS_DEVOLUCAO,
+            ]
         )
         log(
             f"{shipments_finalizados} ShipmentId(s) finalizados na automação: "
@@ -735,27 +773,32 @@ def _valor_filtro_localidade(valor: object) -> str:
 def _filtrar_localidades_sincronizadas(
     tabela: pd.DataFrame,
     chave_widget: str,
+    *,
+    campos: tuple[str, ...] = ("UF", "Cidade", "Destino"),
+    campos_fonte: dict[str, str] | None = None,
 ) -> pd.DataFrame:
-    campos = ("UF", "Cidade", "Destino")
+    campos_fonte = campos_fonte or {}
     valores: dict[str, str] = {}
-    colunas = st.columns([1, 1, 1, 3])
-    for campo, coluna_ui in zip(campos, colunas[:3]):
+    colunas = st.columns([1] * len(campos) + [3])
+    for campo, coluna_ui in zip(campos, colunas[:len(campos)]):
+        campo_fonte = campos_fonte.get(campo, campo)
         candidatas = tabela
         for outro_campo in campos:
             if outro_campo == campo:
                 continue
+            outro_campo_fonte = campos_fonte.get(outro_campo, outro_campo)
             selecionado = st.session_state.get(
                 f"{chave_widget}_filtro_{outro_campo.casefold()}", "Todos"
             )
             if selecionado != "Todos":
                 candidatas = candidatas.loc[
-                    candidatas[outro_campo].map(_valor_filtro_localidade)
+                    candidatas[outro_campo_fonte].map(_valor_filtro_localidade)
                     == selecionado
                 ]
         opcoes = [
             "Todos",
             *sorted(
-                set(candidatas[campo].map(_valor_filtro_localidade)),
+                set(candidatas[campo_fonte].map(_valor_filtro_localidade)),
                 key=_normalizar_rota,
             ),
         ]
@@ -768,8 +811,9 @@ def _filtrar_localidades_sincronizadas(
     filtrada = tabela
     for campo, selecionado in valores.items():
         if selecionado != "Todos":
+            campo_fonte = campos_fonte.get(campo, campo)
             filtrada = filtrada.loc[
-                filtrada[campo].map(_valor_filtro_localidade) == selecionado
+                filtrada[campo_fonte].map(_valor_filtro_localidade) == selecionado
             ]
     return filtrada.copy()
 
@@ -796,9 +840,10 @@ def _renderizar_fila_romaneios(
             sincronizacao_disponivel,
         )
     else:
-        _renderizar_atualizacao_fila_entrada(arquivo_fila)
+        _renderizar_atualizacao_fila_entrada(arquivo_fila, sufixo_chave)
         st.caption(
-            "Esta fila é preenchida automaticamente após a entrada dos pedidos."
+            f"Esta fila de {termo_nome.casefold()} é preenchida automaticamente "
+            "após a entrada dos pedidos."
         )
     fila = FilaRomaneiosEmissao(arquivo_fila)
     tabela = _montar_tabela_fila_persistida(fila)
@@ -823,7 +868,10 @@ def _renderizar_fila_romaneios(
     if status_fila == "ENTRADA":
         df_ctes_volume = _montar_df_ctes_volume_fila(tabela_status_aberto)
         if not df_ctes_volume.empty:
-            st.markdown("#### CTEs da fila Entrada")
+            sufixo_relatorio = (
+                "devolucao" if sufixo_chave == "entrada_devolucao" else "entrada"
+            )
+            st.markdown(f"#### CTEs da fila {termo_nome.casefold()}")
             st.dataframe(df_ctes_volume, hide_index=True, width="stretch")
             csv_ctes_volume = df_ctes_volume.to_csv(
                 index=False,
@@ -832,7 +880,10 @@ def _renderizar_fila_romaneios(
             st.download_button(
                 "Baixar CSV dos CTEs da fila",
                 data=csv_ctes_volume,
-                file_name=f"ctes_fila_entrada_{datetime.now():%Y%m%d_%H%M%S}.csv",
+                file_name=(
+                    f"ctes_fila_{sufixo_relatorio}_"
+                    f"{datetime.now():%Y%m%d_%H%M%S}.csv"
+                ),
                 mime="text/csv",
                 key=f"{chave_widget}_baixar_ctes_volume",
                 width=LARGURA_BOTAO,
@@ -1066,13 +1117,31 @@ def _renderizar_fila_romaneios(
         tabela_manual = tabela_envio.copy()
         shipments_selecionados: list[str] = []
     else:
+        nome_coluna_unidade = (
+            "Unidade Emissão"
+            if sufixo_chave == "entrada_devolucao"
+            else "Unidade atual"
+        )
+        campos_filtro = (
+            ("Tomador", "Unidade Emissão")
+            if sufixo_chave == "entrada_devolucao"
+            else ("UF", "Cidade", "Destino")
+        )
+        campos_fonte = (
+            {"Unidade Emissão": "Rota"}
+            if sufixo_chave == "entrada_devolucao"
+            else {}
+        )
         tabela_manual = _filtrar_localidades_sincronizadas(
             tabela_envio,
             chave_widget,
+            campos=campos_filtro,
+            campos_fonte=campos_fonte,
         )
         st.markdown("#### Pedidos para gerar romaneio")
+        filtros_texto = ", ".join(campos_filtro)
         st.caption(
-            "Filtre por UF, Cidade e Destino, marque os pedidos, escolha a unidade "
+            f"Filtre por {filtros_texto}, marque os pedidos, escolha a unidade "
             "Fraction e clique em Gerar romaneio."
         )
         tabela_editor = pd.DataFrame(
@@ -1086,11 +1155,20 @@ def _renderizar_fila_romaneios(
                 "Palete de origem": tabela_manual["Palete de origem"],
                 "CTE": tabela_manual["CTE"],
                 "ShipmentId": tabela_manual["ShipmentId"],
+                **(
+                    {"Tomador": tabela_manual["Tomador"]}
+                    if sufixo_chave == "entrada_devolucao"
+                    else {}
+                ),
                 coluna_ctes_romaneio: tabela_manual[coluna_ctes_romaneio],
                 "UF": tabela_manual["UF"],
                 "Cidade": tabela_manual["Cidade"],
-                "Destino": tabela_manual["Destino"],
-                "Unidade atual": tabela_manual["Rota"],
+                **(
+                    {"Destino": tabela_manual["Destino"]}
+                    if "Destino" in campos_filtro
+                    else {}
+                ),
+                nome_coluna_unidade: tabela_manual["Rota"],
                 "Status": tabela_manual["Status"],
             },
             index=tabela_manual.index,
@@ -1116,13 +1194,24 @@ def _renderizar_fila_romaneios(
                 "Rua": st.column_config.TextColumn("Rua", width="small"),
                 "CTE": st.column_config.TextColumn("CTE"),
                 "ShipmentId": st.column_config.TextColumn("ShipmentId"),
+                **(
+                    {"Tomador": st.column_config.TextColumn("Tomador")}
+                    if sufixo_chave == "entrada_devolucao"
+                    else {}
+                ),
                 coluna_ctes_romaneio: st.column_config.TextColumn(
                     coluna_ctes_romaneio, width="large"
                 ),
                 "UF": st.column_config.TextColumn("UF", width="small"),
                 "Cidade": st.column_config.TextColumn("Cidade"),
-                "Destino": st.column_config.TextColumn("Destino"),
-                "Unidade atual": st.column_config.TextColumn("Unidade atual"),
+                **(
+                    {"Destino": st.column_config.TextColumn("Destino")}
+                    if "Destino" in campos_filtro
+                    else {}
+                ),
+                nome_coluna_unidade: st.column_config.TextColumn(
+                    nome_coluna_unidade
+                ),
             },
         )
         shipments_selecionados = dados_editados.loc[

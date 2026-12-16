@@ -145,10 +145,6 @@
       "codigo": "000002508"
     },
     {
-      "unidade": "CO ARARUAMA",
-      "codigo": "000001444"
-    },
-    {
       "unidade": "CO ARAXA 02",
       "codigo": "000002600"
     },
@@ -213,12 +209,16 @@
       "codigo": "000002291"
     },
     {
+      "unidade": "CO BELO HORIZONTE",
+      "codigo": "000001059"
+    },
+    {
       "unidade": "CO BELO HORIZONTE 02",
       "codigo": "000001871"
     },
     {
-      "unidade": "CO BELO HORIZONTE 03",
-      "codigo": "000001059"
+      "unidade": "CO BELO HORIZONTE 04",
+      "codigo": "000001420"
     },
     {
       "unidade": "CO BENEVIDES 02",
@@ -485,10 +485,6 @@
       "codigo": "000000964"
     },
     {
-      "unidade": "CO EUNAPOLIS",
-      "codigo": "000002539"
-    },
-    {
       "unidade": "CO EUNAPOLIS 01",
       "codigo": "000002666"
     },
@@ -739,6 +735,10 @@
     {
       "unidade": "CO ITUPEVA",
       "codigo": "000000477"
+    },
+    {
+      "unidade": "CO ITUPEVA 02",
+      "codigo": "000002706"
     },
     {
       "unidade": "CO JABOATAO DOS GUARARAPES 03",
@@ -1157,10 +1157,6 @@
       "codigo": "000000762"
     },
     {
-      "unidade": "CO PORTO FERREIRA 01",
-      "codigo": "000001734"
-    },
-    {
       "unidade": "CO PORTO VELHO 01",
       "codigo": "000000042"
     },
@@ -1274,13 +1270,11 @@
     },
     {
       "unidade": "CO SALVADOR",
-      "codigo": "000001930",
-      "ativo": false
+      "codigo": "000001638"
     },
     {
       "unidade": "CO SALVADOR",
-      "codigo": "000001638",
-      "ativo": false
+      "codigo": "000001930"
     },
     {
       "unidade": "CO SAMAMBAIA 01",
@@ -1401,10 +1395,6 @@
     {
       "unidade": "CO SAO LEOPOLDO 01",
       "codigo": "000000585"
-    },
-    {
-      "unidade": "CO SAO LOURENCO",
-      "codigo": "000001168"
     },
     {
       "unidade": "CO SAO LOURENCO 02",
@@ -1585,10 +1575,6 @@
     {
       "unidade": "CO URUGUAIANA 02",
       "codigo": "000001283"
-    },
-    {
-      "unidade": "CO VALENCA",
-      "codigo": "000002569"
     },
     {
       "unidade": "CO VALINHOS 02",
@@ -1948,12 +1934,11 @@
     },
     {
       "unidade": "FL BRASILIA",
-      "codigo": "000002638",
-      "ativo": false
+      "codigo": "000000004"
     },
     {
       "unidade": "FL BRASILIA",
-      "codigo": "000000004"
+      "codigo": "000002638"
     },
     {
       "unidade": "FL BRASILIA - DEVOLUCAO",
@@ -2033,8 +2018,7 @@
     },
     {
       "unidade": "FL SALVADOR",
-      "codigo": "000002656",
-      "ativo": false
+      "codigo": "000002656"
     },
     {
       "unidade": "FL SALVADOR - DEVOLUCAO",
@@ -2065,12 +2049,24 @@
       "codigo": "000001803"
     },
     {
+      "unidade": "HB NOVA IGUACU 02",
+      "codigo": "000002736"
+    },
+    {
       "unidade": "HB SAO JOSE DOS PINHAIS",
       "codigo": "000002643"
     },
     {
       "unidade": "HB VICOSA 01",
       "codigo": "000002685"
+    },
+    {
+      "unidade": "HUB CD ANHANGUERA",
+      "codigo": "000002731"
+    },
+    {
+      "unidade": "HUB ITAPEVI - DEVOL.",
+      "codigo": "000002724"
     },
     {
       "unidade": "JE ADAMANTINA 01",
@@ -2123,10 +2119,6 @@
     {
       "unidade": "JE BILAC 01",
       "codigo": "000001916"
-    },
-    {
-      "unidade": "JE BURITAMA 02",
-      "codigo": "000002688"
     },
     {
       "unidade": "JE CACAPAVA 05",
@@ -2261,8 +2253,8 @@
       "codigo": "000002474"
     },
     {
-      "unidade": "JE ITAPEMA 01",
-      "codigo": "000002639"
+      "unidade": "JE ITAPEMA 02",
+      "codigo": "000002737"
     },
     {
       "unidade": "JE ITAPEMIRIM 01",
@@ -2385,10 +2377,6 @@
       "codigo": "000002085"
     },
     {
-      "unidade": "JE PALMITAL 01",
-      "codigo": "000002321"
-    },
-    {
       "unidade": "JE PALMITAL 02",
       "codigo": "000002604"
     },
@@ -2441,10 +2429,6 @@
       "codigo": "000002648"
     },
     {
-      "unidade": "JE PRAIA GRANDE 02",
-      "codigo": "000002624"
-    },
-    {
       "unidade": "JE PRESIDENTE EPITACIO 01",
       "codigo": "000001830"
     },
@@ -2467,6 +2451,10 @@
     {
       "unidade": "JE RESENDE 04",
       "codigo": "000002200"
+    },
+    {
+      "unidade": "JE RESENDE 06",
+      "codigo": "000002709"
     },
     {
       "unidade": "JE RIBEIRAO BRANCO 01",
@@ -2577,6 +2565,14 @@
       "codigo": "000002578"
     },
     {
+      "unidade": "JE VARZEA PAULISTA 01",
+      "codigo": "000002721"
+    },
+    {
+      "unidade": "JE VARZEA PAULISTA 02",
+      "codigo": "000002727"
+    },
+    {
       "unidade": "JE VILA EDE 01",
       "codigo": "000002403"
     },
@@ -2603,10 +2599,6 @@
     {
       "unidade": "LJ BELO HORIZONTE 01",
       "codigo": "000001100"
-    },
-    {
-      "unidade": "LJ BELO HORIZONTE 03",
-      "codigo": "000001420"
     },
     {
       "unidade": "LJ BELO HORIZONTE 04",
@@ -2681,10 +2673,6 @@
       "codigo": "000000668"
     },
     {
-      "unidade": "LJ EXTREMA 01",
-      "codigo": "000001189"
-    },
-    {
       "unidade": "LJ EXTREMA 02",
       "codigo": "000002609"
     },
@@ -2743,6 +2731,10 @@
     {
       "unidade": "LJ HOLAMBRA 01",
       "codigo": "000002453"
+    },
+    {
+      "unidade": "LJ ITAPEVI 01",
+      "codigo": "000001431"
     },
     {
       "unidade": "LJ JARAGUA DO SUL 01",
@@ -2874,13 +2866,11 @@
     },
     {
       "unidade": "LJ SAO PAULO",
-      "codigo": "000000916",
-      "ativo": false
+      "codigo": "000001086"
     },
     {
       "unidade": "LJ SAO PAULO",
-      "codigo": "000001086",
-      "ativo": false
+      "codigo": "000000916"
     },
     {
       "unidade": "LJ SAO PAULO 01",
@@ -2933,6 +2923,10 @@
     {
       "unidade": "LJ SAO PAULO 14",
       "codigo": "000002033"
+    },
+    {
+      "unidade": "LJ SAO PAULO 15",
+      "codigo": "000002677"
     },
     {
       "unidade": "LJ SAO PAULO 16",
@@ -2995,39 +2989,39 @@
       "codigo": "000001363"
     },
     {
-      "unidade": "LM / CB / TL  CHAPECO 01",
+      "unidade": "LM / CB / TL CHAPECO 01",
       "codigo": "000001139"
     },
     {
-      "unidade": "LM / CB / TL  JOACABA 01",
+      "unidade": "LM / CB / TL JOACABA 01",
       "codigo": "000001136"
     },
     {
-      "unidade": "LM / CB / TL  JOINVILLE 01",
+      "unidade": "LM / CB / TL JOINVILLE 01",
       "codigo": "000001137"
     },
     {
-      "unidade": "LM / CB / TL  LAGES 01",
+      "unidade": "LM / CB / TL LAGES 01",
       "codigo": "000001138"
     },
     {
-      "unidade": "LM / CB / TL  PASSO FUNDO 01",
+      "unidade": "LM / CB / TL PASSO FUNDO 01",
       "codigo": "000001485"
     },
     {
-      "unidade": "LM / CB / TL  PATO BRANCO 01",
+      "unidade": "LM / CB / TL PATO BRANCO 01",
       "codigo": "000001142"
     },
     {
-      "unidade": "LM / CB / TL  PONTA GROSSA 01",
+      "unidade": "LM / CB / TL PONTA GROSSA 01",
       "codigo": "000001140"
     },
     {
-      "unidade": "LM / CB / TL  SAO LUIS 01",
+      "unidade": "LM / CB / TL SAO LUIS 01",
       "codigo": "000001323"
     },
     {
-      "unidade": "LM / CB / TL  UMUARAMA 01",
+      "unidade": "LM / CB / TL UMUARAMA 01",
       "codigo": "000001141"
     },
     {
@@ -3159,6 +3153,10 @@
       "codigo": "000001800"
     },
     {
+      "unidade": "LM MANHUACU 01",
+      "codigo": "000002707"
+    },
+    {
       "unidade": "LM MONTES CLAROS 01",
       "codigo": "000002063"
     },
@@ -3195,6 +3193,10 @@
       "codigo": "000001529"
     },
     {
+      "unidade": "LM RECIFE 04",
+      "codigo": "000002734"
+    },
+    {
       "unidade": "LM REGISTRO",
       "codigo": "000001028"
     },
@@ -3223,6 +3225,10 @@
       "codigo": "000002553"
     },
     {
+      "unidade": "LM SAO JOAO DE MERITI 01",
+      "codigo": "000002733"
+    },
+    {
       "unidade": "LM SAO JOAO DE MERITI 02",
       "codigo": "000002029"
     },
@@ -3235,7 +3241,7 @@
       "codigo": "000001746"
     },
     {
-      "unidade": "LM SAO LUIS 01",
+      "unidade": "LM SAO LUIS",
       "codigo": "000002585"
     },
     {
@@ -3299,15 +3305,23 @@
       "codigo": "000002678"
     },
     {
+      "unidade": "MILKRUN CO MGC 01",
+      "codigo": "000002730"
+    },
+    {
+      "unidade": "MILKRUN CO SJK 01",
+      "codigo": "000002729"
+    },
+    {
       "unidade": "MILKRUN MCZ",
       "codigo": "000002705"
     },
     {
-      "unidade": "ML / CB / TL  FLORIANOPOLIS 01",
+      "unidade": "ML / CB / TL FLORIANOPOLIS 01",
       "codigo": "000001039"
     },
     {
-      "unidade": "ML / CB / TL  SINOP 01",
+      "unidade": "ML / CB / TL SINOP 01",
       "codigo": "000001040"
     },
     {
@@ -3444,13 +3458,11 @@
     },
     {
       "unidade": "MT JADLOG SEDE",
-      "codigo": "000002593",
-      "ativo": false
+      "codigo": "000002593"
     },
     {
       "unidade": "MT JADLOG SEDE",
-      "codigo": "000000001",
-      "ativo": false
+      "codigo": "000000001"
     },
     {
       "unidade": "MT NEXUS 87 – AEREO",
@@ -3809,10 +3821,6 @@
       "codigo": "000001467"
     },
     {
-      "unidade": "PA SAO BERNARDO DO CAMPO 01",
-      "codigo": "000000683"
-    },
-    {
       "unidade": "PA SAO CARLOS 01",
       "codigo": "000001965"
     },
@@ -3839,6 +3847,10 @@
     {
       "unidade": "PA SAO PAULO 05",
       "codigo": "000001822"
+    },
+    {
+      "unidade": "PA SAO PAULO 06",
+      "codigo": "000002668"
     },
     {
       "unidade": "PA SAO PAULO 07",
@@ -3997,6 +4009,10 @@
       "codigo": "000000561"
     },
     {
+      "unidade": "TC INSUCESSO REV.",
+      "codigo": "000002716"
+    },
+    {
       "unidade": "TC JAD INTERNACIONAL",
       "codigo": "000001393"
     },
@@ -4031,10 +4047,6 @@
     {
       "unidade": "TC PA VINHEDO 02",
       "codigo": "000000537"
-    },
-    {
-      "unidade": "TC REVERSAS-JAD-SAO",
-      "codigo": "000000037"
     },
     {
       "unidade": "TC RIO CONFINADOS",
@@ -4086,13 +4098,11 @@
     },
     {
       "unidade": "TC VULNERAVEL",
-      "codigo": "000001797",
-      "ativo": false
+      "codigo": "000001795"
     },
     {
       "unidade": "TC VULNERAVEL",
-      "codigo": "000001795",
-      "ativo": false
+      "codigo": "000001797"
     },
     {
       "unidade": "TC VULNERAVEL TECA",
@@ -4105,6 +4115,10 @@
     {
       "unidade": "TECA MATRIZ 2",
       "codigo": "000001892"
+    },
+    {
+      "unidade": "TECA REV. CDA",
+      "codigo": "000002715"
     },
     {
       "unidade": "TL ARACATUBA",
@@ -4167,16 +4181,28 @@
       "codigo": "000002675"
     },
     {
-      "unidade": "4B LJ SAO PAULO 15",
-      "codigo": "000002677"
+      "unidade": "5B CO COLATINA 01",
+      "codigo": "000002714"
     },
     {
-      "unidade": "5B CO ITUPEVA 02",
-      "codigo": "000002706"
+      "unidade": "5B CO LINHARES 02",
+      "codigo": "000002713"
+    },
+    {
+      "unidade": "5B CO RIO BRANCO 01 FL",
+      "codigo": "000002710"
     },
     {
       "unidade": "5B CO VALENCA 01",
       "codigo": "000002684"
+    },
+    {
+      "unidade": "6B CO BELFORD ROXO 02",
+      "codigo": "000002725"
+    },
+    {
+      "unidade": "6B CO PORTO FERREIRA 02",
+      "codigo": "000002717"
     }
   ],
   "codigo_preferencial_por_unidade": {

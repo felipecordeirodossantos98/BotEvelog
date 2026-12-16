@@ -105,6 +105,37 @@ def _capturar_valor_rotulo_fraction(page, rotulo: str) -> str:
     raise RuntimeError(f"O resultado do Fraction não trouxe um valor para '{rotulo}'.")
 
 
+def _capturar_texto_rotulo_fraction(page, rotulo: str) -> str:
+    """Lê o texto associado a um rótulo do resultado de pesquisa."""
+    marcador = page.get_by_text(rotulo).first
+    marcador.wait_for(state="visible", timeout=30_000)
+    nome_rotulo = rotulo.rstrip(":").strip()
+    padrao = re.compile(
+        rf"{re.escape(nome_rotulo)}\s*:\s*(.*?)(?=\s+(?:Conhecimento|Volumes)\s*:|$)",
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+
+    for nivel in range(7):
+        elemento = marcador if nivel == 0 else marcador.locator("xpath=" + "/.." * nivel)
+        try:
+            texto = elemento.inner_text().strip()
+        except PlaywrightError:
+            continue
+        encontrado = padrao.search(texto)
+        if encontrado and encontrado.group(1).strip():
+            return " ".join(encontrado.group(1).split())
+
+        linhas = [linha.strip() for linha in texto.splitlines() if linha.strip()]
+        for indice, linha in enumerate(linhas):
+            if linha.rstrip(":").strip().casefold() == nome_rotulo.casefold():
+                if indice + 1 < len(linhas):
+                    proxima = linhas[indice + 1]
+                    if not re.match(r"^[A-Za-zÀ-ÿ][^:]{0,40}:\s*$", proxima):
+                        return proxima
+
+    raise RuntimeError(f"O resultado do Fraction não trouxe um valor para '{rotulo}'.")
+
+
 def _pedido_nao_encontrado_fraction(page) -> bool:
     try:
         texto = _normalizar_cabecalho_consulta_fraction(page.locator("body").inner_text())
@@ -152,6 +183,7 @@ def _consultar_shipment_id_fraction(
             log(f"ShipmentId {shipment_id}: pedido não encontrado no Fraction.")
             return {
                 "CTE": "",
+                "Tomador": "",
                 "Volumes Sistema": None,
                 "Situação consulta": "Não encontrado no Fraction",
             }
@@ -161,9 +193,17 @@ def _consultar_shipment_id_fraction(
         raise ValueError(
             f"ShipmentId {shipment_id}: o Fraction retornou um total de volumes inválido ({volumes})."
         )
-    log(f"ShipmentId {shipment_id}: CTE {cte}, {volumes} volume(s) no Fraction.")
+    try:
+        tomador = _capturar_texto_rotulo_fraction(page, "Tomador:")
+    except (PlaywrightTimeoutError, RuntimeError):
+        tomador = ""
+    log(
+        f"ShipmentId {shipment_id}: CTE {cte}, "
+        f"{volumes} volume(s) no Fraction."
+    )
     return {
         "CTE": cte,
+        "Tomador": tomador,
         "Volumes Sistema": volumes,
         "Situação consulta": "Consultado",
     }

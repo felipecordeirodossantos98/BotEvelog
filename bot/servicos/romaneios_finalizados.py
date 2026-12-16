@@ -39,7 +39,7 @@ def sincronizar_shipments_finalizados(
     registrar_shipments_finalizados(shipments_finalizados)
     shipments_finalizados = carregar_shipments_finalizados()
 
-    # Bloqueia cópias abertas do mesmo pedido nos bancos das duas filas.
+    # Bloqueia cópias abertas do mesmo pedido nos bancos das filas.
     for caminho in caminhos:
         if caminho.is_file():
             FilaRomaneiosEmissao(caminho).finalizar_shipments(

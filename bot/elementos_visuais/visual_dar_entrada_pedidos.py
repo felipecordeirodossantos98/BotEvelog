@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import defaultdict
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
@@ -14,16 +15,23 @@ from automacoes.dar_entrada_pedidos import (
     agrupar_etiquetas_importadas,
     baixar_bases_por_romaneios,
     coletar_ctes_liberados_para_entrada,
+    gerar_ctes_para_entrada,
+    gerar_etiquetas_faltantes,
     montar_base_pedidos,
     normalizar_numeros_romaneio,
     salvar_base_entrada_pedidos,
 )
 from automacoes.gerar_romaneios import (
     baixar_etiquetas_drive,
+    consultar_dados_performance_ctes,
     preparar_tabela_entrada_para_fila,
     selecionar_txt_novos_do_zip,
 )
-from servicos.fraction import CredenciaisFractionInvalidasError
+from servicos.fraction import (
+    CredenciaisFractionInvalidasError,
+    consultar_ctes_por_etiquetas_fraction,
+    consultar_shipments_no_fraction,
+)
 from servicos.fila_romaneios_emissao import FilaRomaneiosEmissao
 from servicos.romaneios_finalizados import sincronizar_shipments_finalizados
 from utils.interface import (
@@ -38,6 +46,7 @@ from utils.interface import (
 from utils.config import (
     ARQUIVO_FILA_ROMANEIOS_EMISSAO,
     ARQUIVO_FILA_ROMANEIOS_ENTRADA,
+    ARQUIVO_FILA_ROMANEIOS_DEVOLUCAO,
 )
 from utils.logs import criar_logger_execucao
 
@@ -46,6 +55,161 @@ CHAVE_RESULTADO = "visual_dar_entrada_pedidos_resultado"
 CHAVE_CONFIRMACOES_DIVERGENCIAS = "visual_dar_entrada_pedidos_confirmacoes"
 CHAVE_ADICAO_RECEBIMENTO = "visual_dar_entrada_pedidos_processados_v2"
 CHAVE_ETIQUETAS_DRIVE = "visual_dar_entrada_pedidos_etiquetas_drive"
+
+
+def _montar_tabela_pedidos_drive_entrada(
+    conteudo: bytes,
+    nome_arquivo: str,
+    *,
+    arquivo_fila: Path,
+    log,
+) -> tuple[pd.DataFrame, int, int]:
+    """Confere TXT Entrada sem romaneios, usando status e consultas do Fraction."""
+    pedidos = agrupar_etiquetas_importadas(conteudo, nome_arquivo, log=log)
+    total_etiquetas = sum(len(pedido["ETIQUETAS"]) for pedido in pedidos)
+    fila_entrada = FilaRomaneiosEmissao(arquivo_fila)
+    pedidos = _filtrar_etiquetas_ja_na_fila(
+        pedidos,
+        fila_entrada.etiquetas_conhecidas(),
+        log=log,
+    )
+    etiquetas = list(dict.fromkeys(
+        etiqueta
+        for pedido in pedidos
+        for etiqueta in pedido.get("ETIQUETAS", [])
+    ))
+    colunas = [
+        "CTE",
+        "ShipmentId",
+        "Tomador",
+        "Etiquetas do pedido",
+        "Status atual",
+        "Volumes Sistema",
+        "Volumes Etiquetas",
+        "Etiquetas faltantes",
+        "CTEs para dar entrada",
+    ]
+    if not etiquetas:
+        return pd.DataFrame(columns=colunas), total_etiquetas, 0
+
+    with tempfile.TemporaryDirectory(
+        prefix="botevelog_conferencia_drive_entrada_"
+    ) as pasta:
+        cte_por_etiqueta = consultar_ctes_por_etiquetas_fraction(
+            etiquetas,
+            log=log,
+        )
+        ctes = list(dict.fromkeys(
+            cte for cte in cte_por_etiqueta.values() if str(cte).strip()
+        ))
+        performance = consultar_dados_performance_ctes(
+            ctes,
+            log=log,
+            pasta_temporaria=Path(pasta),
+        )
+
+    etiquetas_por_pedido: dict[str, list[tuple[str, str]]] = defaultdict(list)
+    dados_performance_por_pedido: dict[str, list[dict[str, str]]] = defaultdict(list)
+    for pedido in pedidos:
+        shipment_id = str(pedido["ShipmentId"])
+        for etiqueta in pedido.get("ETIQUETAS", []):
+            cte_etiqueta = cte_por_etiqueta.get(etiqueta, "")
+            dados_cte = performance.get(cte_etiqueta, {})
+            etiquetas_por_pedido[shipment_id].append(
+                (etiqueta, cte_etiqueta)
+            )
+            dados_performance_por_pedido[shipment_id].append(dados_cte)
+
+    shipments = list(etiquetas_por_pedido)
+    dados_fraction = consultar_shipments_no_fraction(shipments, log=log)
+    shipments_sem_cte_por_etiqueta = [
+        shipment_id
+        for shipment_id, pares in etiquetas_por_pedido.items()
+        if any(not cte.strip() for _, cte in pares)
+    ]
+    ctes_base_fallback = list(dict.fromkeys(
+        str(dados_fraction.get(shipment_id, {}).get("CTE", "")).strip()
+        for shipment_id in shipments_sem_cte_por_etiqueta
+        if str(dados_fraction.get(shipment_id, {}).get("CTE", "")).strip()
+    ))
+    performance_fallback: dict[str, dict[str, str]] = {}
+    if ctes_base_fallback:
+        with tempfile.TemporaryDirectory(
+            prefix="botevelog_performance_cte_base_"
+        ) as pasta:
+            performance_fallback = consultar_dados_performance_ctes(
+                ctes_base_fallback,
+                log=log,
+                pasta_temporaria=Path(pasta),
+            )
+
+    linhas: list[dict[str, object]] = []
+    etiquetas_com_cte = 0
+    for shipment_id, pares in etiquetas_por_pedido.items():
+        etiquetas = list(dict.fromkeys(etiqueta for etiqueta, _ in pares))
+        ctes_por_etiqueta = [cte for _, cte in pares]
+        dados = dados_fraction.get(shipment_id, {})
+        cte = str(dados.get("CTE", "")).strip()
+        volumes_sistema = dados.get("Volumes Sistema")
+        if volumes_sistema is not None:
+            volumes_sistema = int(volumes_sistema)
+        if any(not cte.strip() for cte in ctes_por_etiqueta):
+            ctes_gerados = gerar_ctes_para_entrada(
+                cte,
+                etiquetas,
+                volumes_sistema,
+            ).splitlines()
+            if len(ctes_gerados) == len(etiquetas):
+                ctes_por_etiqueta = ctes_gerados
+        etiquetas_com_cte += sum(bool(valor.strip()) for valor in ctes_por_etiqueta)
+        status_por_cte: dict[str, str] = {}
+        for indice, ((_, cte_etiqueta), dados_cte) in enumerate(
+            zip(pares, dados_performance_por_pedido[shipment_id])
+        ):
+            cte_status = (
+                ctes_por_etiqueta[indice]
+                if indice < len(ctes_por_etiqueta)
+                else ""
+            )
+            dados_fallback = performance_fallback.get(cte, {})
+            status = (
+                str(dados_cte.get("Status", "")).strip()
+                or str(dados_fallback.get("Status", "")).strip()
+                or "SEM STATUS"
+            )
+            chave_status = cte_status or cte_etiqueta or "CTE NÃO LOCALIZADO"
+            status_por_cte.setdefault(chave_status, status)
+        status_atual = "\n".join(
+            (
+                status
+                if cte != "CTE NÃO LOCALIZADO" and len(status_por_cte) == 1
+                else f"{cte}: {status}"
+            )
+            for cte, status in status_por_cte.items()
+        )
+        linhas.append({
+            "CTE": cte,
+            "ShipmentId": shipment_id,
+            "Tomador": str(dados.get("Tomador", "")).strip(),
+            "Etiquetas do pedido": "\n".join(etiquetas),
+            "Status atual": status_atual,
+            "Volumes Sistema": volumes_sistema,
+            "Volumes Etiquetas": len(etiquetas),
+            "Etiquetas faltantes": gerar_etiquetas_faltantes(
+                shipment_id, etiquetas, volumes_sistema
+            ),
+            "CTEs para dar entrada": "\n".join(ctes_por_etiqueta),
+        })
+
+    log(
+        f"TXT Entrada: {total_etiquetas} etiqueta(s) carregada(s); "
+        f"{etiquetas_com_cte} com CTE localizado; status atual consultado na Performance."
+    )
+    return (
+        pd.DataFrame(linhas, columns=colunas),
+        total_etiquetas,
+        etiquetas_com_cte,
+    )
 
 
 def _filtrar_etiquetas_ja_na_fila(
@@ -109,18 +273,56 @@ def _filtrar_etiquetas_ja_na_fila(
 
 def renderizar_dar_entrada_pedidos() -> None:
     shipments_finalizados = sincronizar_shipments_finalizados(
-        [ARQUIVO_FILA_ROMANEIOS_EMISSAO, ARQUIVO_FILA_ROMANEIOS_ENTRADA]
+        [
+            ARQUIVO_FILA_ROMANEIOS_EMISSAO,
+            ARQUIVO_FILA_ROMANEIOS_ENTRADA,
+            ARQUIVO_FILA_ROMANEIOS_DEVOLUCAO,
+        ]
     )
+    tab_entrada, tab_devolucoes = st.tabs(
+        ["Dar entrada", "Dar entrada devoluções"]
+    )
+    with tab_entrada:
+        _renderizar_fluxo_entrada_pedidos(
+            usar_base_drive_entrada=False,
+            shipments_finalizados=shipments_finalizados,
+        )
+    with tab_devolucoes:
+        _renderizar_fluxo_entrada_pedidos(
+            usar_base_drive_entrada=True,
+            shipments_finalizados=shipments_finalizados,
+        )
+
+
+def _renderizar_fluxo_entrada_pedidos(
+    *,
+    usar_base_drive_entrada: bool,
+    shipments_finalizados: set[str],
+) -> None:
     st.subheader("Dar entrada em pedidos")
+    modo_entrada = "devolucoes" if usar_base_drive_entrada else "padrao"
+    arquivo_fila_entrada = (
+        ARQUIVO_FILA_ROMANEIOS_DEVOLUCAO
+        if usar_base_drive_entrada
+        else ARQUIVO_FILA_ROMANEIOS_ENTRADA
+    )
+    chave_resultado = f"{CHAVE_RESULTADO}_{modo_entrada}"
+    chave_confirmacoes = f"{CHAVE_CONFIRMACOES_DIVERGENCIAS}_{modo_entrada}"
+    chave_adicao = f"{CHAVE_ADICAO_RECEBIMENTO}_{modo_entrada}"
+    chave_etiquetas_drive = f"{CHAVE_ETIQUETAS_DRIVE}_{modo_entrada}"
 
     faltantes = avisar_variaveis_faltantes("dar_entrada_pedidos")
-    numeros_romaneio_texto = st.text_area(
-        "Números dos romaneios",
-        placeholder="Informe um ou mais números, um por linha ou separados por vírgula",
-        height=110,
-        width=LARGURA_COMPONENTE,
-        key="dar_entrada_pedidos_numeros_romaneio",
-    )
+    if usar_base_drive_entrada:
+        faltantes += avisar_variaveis_faltantes("extrair_performance_emissao")
+    numeros_romaneio_texto = ""
+    if not usar_base_drive_entrada:
+        numeros_romaneio_texto = st.text_area(
+            "Números dos romaneios",
+            placeholder="Informe um ou mais números, um por linha ou separados por vírgula",
+            height=110,
+            width=LARGURA_COMPONENTE,
+            key="dar_entrada_pedidos_numeros_romaneio",
+        )
     numeros_romaneio: list[str] = []
     erro_romaneios = None
     if numeros_romaneio_texto.strip():
@@ -133,15 +335,15 @@ def renderizar_dar_entrada_pedidos() -> None:
 
     buscar_drive = st.button(
         "Sincronizar etiquetas do Drive",
-        key="dar_entrada_pedidos_buscar_etiquetas_drive",
+        key=f"dar_entrada_pedidos_buscar_etiquetas_drive_{modo_entrada}",
         width=LARGURA_BOTAO,
     )
     if buscar_drive:
         faltantes_drive = avisar_variaveis_faltantes("importar_etiquetas_drive")
         if not faltantes_drive:
-            st.session_state.pop(CHAVE_ETIQUETAS_DRIVE, None)
-            st.session_state.pop(CHAVE_RESULTADO, None)
-            st.session_state.pop(CHAVE_CONFIRMACOES_DIVERGENCIAS, None)
+            st.session_state.pop(chave_etiquetas_drive, None)
+            st.session_state.pop(chave_resultado, None)
+            st.session_state.pop(chave_confirmacoes, None)
             _, log_visual = criar_painel_execucao(
                 "logs_dar_entrada_pedidos"
             )
@@ -166,7 +368,7 @@ def renderizar_dar_entrada_pedidos() -> None:
                         )
                     else:
                         fila_entrada = FilaRomaneiosEmissao(
-                            ARQUIVO_FILA_ROMANEIOS_ENTRADA
+                            arquivo_fila_entrada
                         )
                         conteudo_novo, arquivos_novos = selecionar_txt_novos_do_zip(
                             caminho_zip.read_bytes(),
@@ -180,14 +382,14 @@ def renderizar_dar_entrada_pedidos() -> None:
                         if not arquivos_novos:
                             warning("Não há bases novas para sincronizar.")
                         else:
-                            st.session_state[CHAVE_ETIQUETAS_DRIVE] = {
+                            st.session_state[chave_etiquetas_drive] = {
                                 "nome": caminho_zip.name,
                                 "conteudo": conteudo_novo,
                                 "arquivos": arquivos_novos,
                             }
-                            st.session_state.pop(CHAVE_RESULTADO, None)
+                            st.session_state.pop(chave_resultado, None)
                             st.session_state.pop(
-                                CHAVE_CONFIRMACOES_DIVERGENCIAS,
+                                chave_confirmacoes,
                                 None,
                             )
                             log(
@@ -196,7 +398,11 @@ def renderizar_dar_entrada_pedidos() -> None:
                             )
                             success(
                                 f"{len(arquivos_novos)} TXT(s) novo(s) carregado(s). "
-                                "Confira os romaneios e monte a base para dar entrada."
+                                + (
+                                    "Confira as etiquetas e monte a base para dar entrada."
+                                    if usar_base_drive_entrada
+                                    else "Confira os romaneios e monte a base para dar entrada."
+                                )
                             )
             except Exception as erro_drive:
                 log(
@@ -205,7 +411,7 @@ def renderizar_dar_entrada_pedidos() -> None:
                 )
                 error(f"Não foi possível buscar etiquetas no Drive: {erro_drive}")
 
-    arquivo_etiquetas_drive = st.session_state.get(CHAVE_ETIQUETAS_DRIVE)
+    arquivo_etiquetas_drive = st.session_state.get(chave_etiquetas_drive)
     if arquivo_etiquetas_drive:
         nome_arquivo_etiquetas = str(arquivo_etiquetas_drive["nome"])
         conteudo_etiquetas = bytes(arquivo_etiquetas_drive["conteudo"])
@@ -218,9 +424,11 @@ def renderizar_dar_entrada_pedidos() -> None:
     if not arquivo_pronto:
         st.info("Busque as etiquetas no Drive para continuar.")
     identificador_arquivos = None
-    if arquivo_pronto and numeros_romaneio and not erro_romaneios:
+    if arquivo_pronto and (usar_base_drive_entrada or numeros_romaneio) and not erro_romaneios:
         identificador_arquivos = sha256(
-            "\n".join(numeros_romaneio).encode("utf-8")
+            modo_entrada.encode("utf-8")
+            + b"\0"
+            + "\n".join(numeros_romaneio).encode("utf-8")
             + b"\0"
             + nome_arquivo_etiquetas.encode("utf-8")
             + b"\0"
@@ -228,20 +436,24 @@ def renderizar_dar_entrada_pedidos() -> None:
         ).hexdigest()
 
     iniciar = st.button(
-        "Montar base para dar entrada",
+        (
+            "Conferir etiquetas para dar entrada"
+            if usar_base_drive_entrada
+            else "Montar base para dar entrada"
+        ),
         type="primary",
-        key="dar_entrada_pedidos_montar",
+        key=f"dar_entrada_pedidos_montar_{modo_entrada}",
         width=LARGURA_BOTAO,
         disabled=(
             bool(faltantes)
-            or not numeros_romaneio
+            or (not usar_base_drive_entrada and not numeros_romaneio)
             or bool(erro_romaneios)
             or not arquivo_pronto
         ),
     )
     if iniciar:
-        st.session_state.pop(CHAVE_RESULTADO, None)
-        st.session_state.pop(CHAVE_CONFIRMACOES_DIVERGENCIAS, None)
+        st.session_state.pop(chave_resultado, None)
+        st.session_state.pop(chave_confirmacoes, None)
         _, log_visual = criar_painel_execucao(
             "logs_dar_entrada_pedidos"
         )
@@ -251,61 +463,114 @@ def renderizar_dar_entrada_pedidos() -> None:
             rotulo="dar_entrada_pedidos",
         )
         try:
-            log(
-                f"Iniciando consulta para {len(numeros_romaneio)} romaneio(s): "
-                + ", ".join(numeros_romaneio)
-            )
-            log(
-                f"Registro compartilhado: {len(shipments_finalizados)} "
-                "ShipmentId(s) já finalizados serão mantidos fora da fila de romaneios."
-            )
-            pedidos = agrupar_etiquetas_importadas(
-                conteudo_etiquetas,
-                nome_arquivo_etiquetas,
-                log=log,
-            )
-            fila_entrada = FilaRomaneiosEmissao(
-                ARQUIVO_FILA_ROMANEIOS_ENTRADA
-            )
-            pedidos = _filtrar_etiquetas_ja_na_fila(
-                pedidos,
-                fila_entrada.etiquetas_conhecidas(),
-                log=log,
-            )
-            if not pedidos:
-                warning(
-                    "Todas as etiquetas deste arquivo já constam na fila de Entrada."
+            if usar_base_drive_entrada:
+                log("Iniciando conferência pelas etiquetas da base Entrada do Drive.")
+                log(
+                    f"Registro compartilhado: {len(shipments_finalizados)} "
+                    "ShipmentId(s) já finalizados serão mantidos fora da fila."
                 )
-                return
-            total_etiquetas = sum(
-                int(pedido["VOLUMES_ETIQUETAS"]) for pedido in pedidos
-            )
-            log(
-                f"Etiquetas reunidas: {total_etiquetas} etiqueta(s) em "
-                f"{len(pedidos)} ShipmentId(s)."
-            )
-            with st.spinner(
-                "Consultando o Fraction e montando a conferência..."
-            ):
-                bases = baixar_bases_por_romaneios(
-                    numeros_romaneio,
+                with st.spinner(
+                    "Consultando status na Performance e volumes no Fraction..."
+                ):
+                    (
+                        tabela_drive,
+                        etiquetas_drive_total,
+                        etiquetas_drive_mapeadas,
+                    ) = _montar_tabela_pedidos_drive_entrada(
+                        conteudo_etiquetas,
+                        nome_arquivo_etiquetas,
+                        arquivo_fila=arquivo_fila_entrada,
+                        log=log,
+                    )
+                if tabela_drive.empty:
+                    warning(
+                        "Não há etiquetas novas para conferir; elas já foram "
+                        "processadas ou já estão na fila Entrada."
+                    )
+                    return
+                if etiquetas_drive_mapeadas < etiquetas_drive_total:
+                    warning(
+                        f"{etiquetas_drive_total - etiquetas_drive_mapeadas} "
+                        "etiqueta(s) não tiveram CTE localizado. Elas aparecem "
+                        "na conferência, mas o pedido ficará bloqueado para entrada."
+                    )
+                resultado = {
+                    "tabela": tabela_drive,
+                    "pedidos_fora_romaneios": pd.DataFrame(
+                        columns=[
+                            "CTE", "ShipmentId", "Etiquetas do pedido",
+                            "Volumes Fraction", "Volumes Etiquetas",
+                            "Etiquetas faltantes", "CTEs para dar entrada", "Situação",
+                        ]
+                    ),
+                    "divergencias": int(
+                        (
+                            tabela_drive["Volumes Sistema"]
+                            != tabela_drive["Volumes Etiquetas"]
+                        ).sum()
+                    ),
+                    "etiquetas_drive_total": etiquetas_drive_total,
+                    "etiquetas_drive_mapeadas": etiquetas_drive_mapeadas,
+                }
+            else:
+                log(
+                    f"Iniciando consulta para {len(numeros_romaneio)} romaneio(s): "
+                    + ", ".join(numeros_romaneio)
+                )
+                log(
+                    f"Registro compartilhado: {len(shipments_finalizados)} "
+                    "ShipmentId(s) já finalizados serão mantidos fora da fila de romaneios."
+                )
+                pedidos = agrupar_etiquetas_importadas(
+                    conteudo_etiquetas,
+                    nome_arquivo_etiquetas,
                     log=log,
                 )
-                resultado = montar_base_pedidos(
-                    bases["unitizado"],
-                    bases["inconsistencia"],
+                fila_entrada = FilaRomaneiosEmissao(
+                    arquivo_fila_entrada
+                )
+                pedidos = _filtrar_etiquetas_ja_na_fila(
                     pedidos,
+                    fila_entrada.etiquetas_conhecidas(),
                     log=log,
                 )
+                if not pedidos:
+                    warning(
+                        "Todas as etiquetas deste arquivo já constam na fila de Entrada."
+                    )
+                    return
+                total_etiquetas = sum(
+                    int(pedido["VOLUMES_ETIQUETAS"]) for pedido in pedidos
+                )
+                log(
+                    f"Etiquetas reunidas: {total_etiquetas} etiqueta(s) em "
+                    f"{len(pedidos)} ShipmentId(s)."
+                )
+                with st.spinner(
+                    "Consultando o Fraction e montando a conferência..."
+                ):
+                    bases = baixar_bases_por_romaneios(
+                        numeros_romaneio,
+                        log=log,
+                    )
+                    resultado = montar_base_pedidos(
+                        bases["unitizado"],
+                        bases["inconsistencia"],
+                        pedidos,
+                        log=log,
+                    )
+                    resultado["tabela"]["Tomador"] = ""
+                    resultado["tabela"]["Status atual"] = ""
                 pedidos_fora_romaneios = resultado["pedidos_fora_romaneios"]
                 if not pedidos_fora_romaneios.empty:
                     log(
                         f"{len(pedidos_fora_romaneios)} ShipmentId(s) do TXT não "
                         "constam nos Unitizados consultados; permanecerão fora da entrada."
                     )
-            st.session_state[CHAVE_RESULTADO] = {
+            st.session_state[chave_resultado] = {
                 "arquivos": identificador_arquivos,
-                "romaneios": numeros_romaneio,
+                "romaneios": numeros_romaneio if not usar_base_drive_entrada else [],
+                "modo": modo_entrada,
                 **resultado,
             }
             success(
@@ -324,7 +589,7 @@ def renderizar_dar_entrada_pedidos() -> None:
             error(f"A consulta por etiqueta foi interrompida: {erro_execucao}")
             return
 
-    resultado_atual = st.session_state.get(CHAVE_RESULTADO)
+    resultado_atual = st.session_state.get(chave_resultado)
     if (
         not resultado_atual
         or not identificador_arquivos
@@ -340,9 +605,11 @@ def renderizar_dar_entrada_pedidos() -> None:
         width="stretch",
         column_config={
             "CTE": st.column_config.TextColumn("CTE"),
-            "Manifesto": st.column_config.TextColumn("Manifesto"),
-            "Destino": st.column_config.TextColumn("Destino"),
             "ShipmentId": st.column_config.TextColumn("ShipmentId"),
+            "Tomador": st.column_config.TextColumn("Tomador", width="medium"),
+            "Status atual": st.column_config.TextColumn(
+                "Status atual", width="medium"
+            ),
             "Etiquetas do pedido": st.column_config.TextColumn(
                 "Etiquetas do pedido", width="large"
             ),
@@ -395,7 +662,7 @@ def renderizar_dar_entrada_pedidos() -> None:
         )
 
     confirmacao_atual = st.session_state.get(
-        CHAVE_CONFIRMACOES_DIVERGENCIAS, {}
+        chave_confirmacoes, {}
     )
     confirmacao_registrada = confirmacao_atual.get("arquivos") == identificador_arquivos
     ctes_confirmados = (
@@ -403,7 +670,9 @@ def renderizar_dar_entrada_pedidos() -> None:
     )
 
     if total_divergencias:
-        with st.form(key=f"dar_entrada_pedidos_confirmar_{identificador_arquivos[:16]}"):
+        with st.form(
+            key=f"dar_entrada_pedidos_confirmar_{modo_entrada}_{identificador_arquivos[:16]}"
+        ):
             selecionados_no_formulario: list[str] = []
             for _, linha in divergencias_df.iterrows():
                 cte = str(linha["CTE"])
@@ -416,7 +685,7 @@ def renderizar_dar_entrada_pedidos() -> None:
                     f"{int(linha['Volumes Sistema'])}; bipados: "
                     f"{int(linha['Volumes Etiquetas'])}; "
                     f"{quantidade_faltantes} etiqueta(s) faltante(s).",
-                    key=f"dar_entrada_pedidos_autorizar_{identificador_arquivos[:16]}_{cte}",
+                    key=f"dar_entrada_pedidos_autorizar_{modo_entrada}_{identificador_arquivos[:16]}_{cte}",
                 )
                 if autorizar:
                     selecionados_no_formulario.append(cte)
@@ -430,7 +699,7 @@ def renderizar_dar_entrada_pedidos() -> None:
         if confirmar_selecao:
             ctes_confirmados = set(selecionados_no_formulario)
             confirmacao_registrada = True
-            st.session_state[CHAVE_CONFIRMACOES_DIVERGENCIAS] = {
+            st.session_state[chave_confirmacoes] = {
                 "arquivos": identificador_arquivos,
                 "ctes": sorted(ctes_confirmados),
             }
@@ -448,6 +717,24 @@ def renderizar_dar_entrada_pedidos() -> None:
             tabela_para_entrada.at[indice, "CTEs para dar entrada"] = ""
             situacoes.append("VOLUME DO SISTEMA NÃO LOCALIZADO")
             continue
+
+        if resultado_atual.get("modo") == "devolucoes":
+            quantidade_etiquetas = len(
+                [
+                    etiqueta
+                    for etiqueta in str(linha["Etiquetas do pedido"]).splitlines()
+                    if etiqueta.strip()
+                ]
+            )
+            ctes_por_etiqueta = [
+                valor.strip()
+                for valor in str(linha["CTEs para dar entrada"]).splitlines()
+                if valor.strip()
+            ]
+            if len(ctes_por_etiqueta) != quantidade_etiquetas:
+                tabela_para_entrada.at[indice, "CTEs para dar entrada"] = ""
+                situacoes.append("CTE NÃO LOCALIZADO")
+                continue
 
         divergente = (
             int(volumes_sistema) != int(linha["Volumes Etiquetas"])
@@ -478,7 +765,12 @@ def renderizar_dar_entrada_pedidos() -> None:
         situacoes_liberadas
     ).sum()
     pendentes = tabela_para_entrada["Situação da entrada"].isin(
-        ["AGUARDANDO CONFIRMAÇÃO", "NÃO AUTORIZADO", "VOLUME DO SISTEMA NÃO LOCALIZADO"]
+        [
+            "AGUARDANDO CONFIRMAÇÃO",
+            "NÃO AUTORIZADO",
+            "VOLUME DO SISTEMA NÃO LOCALIZADO",
+            "CTE NÃO LOCALIZADO",
+        ]
     ).sum()
     st.caption(
         f"Próxima etapa: {liberados} CTE(s) liberado(s); "
@@ -503,7 +795,7 @@ def renderizar_dar_entrada_pedidos() -> None:
         )
 
     ctes_liberados = coletar_ctes_liberados_para_entrada(tabela_para_entrada)
-    registro_adicoes = st.session_state.get(CHAVE_ADICAO_RECEBIMENTO, {})
+    registro_adicoes = st.session_state.get(chave_adicao, {})
     if registro_adicoes.get("arquivos") == identificador_arquivos:
         ctes_adicionados = set(registro_adicoes.get("adicionados", []))
         ctes_incerto = set(registro_adicoes.get("incertos", []))
@@ -528,7 +820,7 @@ def renderizar_dar_entrada_pedidos() -> None:
     adicionar = st.button(
         "Dar entrada nos pedidos",
         type="primary",
-        key=f"dar_entrada_adicionar_{identificador_arquivos[:16]}",
+        key=f"dar_entrada_adicionar_{modo_entrada}_{identificador_arquivos[:16]}",
         width=LARGURA_BOTAO,
         disabled=not ctes_para_adicionar,
     )
@@ -551,7 +843,7 @@ def renderizar_dar_entrada_pedidos() -> None:
                     ctes_para_adicionar,
                     log=log,
                 )
-            st.session_state[CHAVE_ADICAO_RECEBIMENTO] = {
+            st.session_state[chave_adicao] = {
                 "arquivos": identificador_arquivos,
                 "adicionados": sorted(
                     ctes_adicionados | set(resultado_adicao["ctes"])
@@ -573,7 +865,7 @@ def renderizar_dar_entrada_pedidos() -> None:
                     )
                 else:
                     fila_entrada = FilaRomaneiosEmissao(
-                        ARQUIVO_FILA_ROMANEIOS_ENTRADA
+                        arquivo_fila_entrada
                     )
                     resultado_fila = fila_entrada.importar_fila(
                         tabela_fila_entrada,
@@ -609,14 +901,21 @@ def renderizar_dar_entrada_pedidos() -> None:
             arquivos_drive_entrada = list(
                 (arquivo_etiquetas_drive or {}).get("arquivos", [])
             )
+            entrada_drive_completa = (
+                resultado_atual.get("modo")
+                != "devolucoes"
+                or resultado_atual.get("etiquetas_drive_total")
+                == resultado_atual.get("etiquetas_drive_mapeadas")
+            )
             if (
                 arquivos_drive_entrada
                 and ctes_liberados
                 and pendentes == 0
                 and set(ctes_liberados).issubset(ctes_confirmados)
+                and entrada_drive_completa
             ):
                 fila_entrada = FilaRomaneiosEmissao(
-                    ARQUIVO_FILA_ROMANEIOS_ENTRADA
+                    arquivo_fila_entrada
                 )
                 registrados = fila_entrada.registrar_arquivos_dar_entrada(
                     arquivos_drive_entrada
@@ -628,8 +927,8 @@ def renderizar_dar_entrada_pedidos() -> None:
             elif arquivos_drive_entrada:
                 log(
                     "TXT de Entrada mantidos como pendentes de sincronização: "
-                    "a conferência ainda tem CTE(s) aguardando confirmação, "
-                    "volume ou processamento."
+                    "há etiqueta(s) fora do status ENTRADA ou CTE(s) "
+                    "aguardando confirmação, volume ou processamento."
                 )
             try:
                 caminho_base = salvar_base_entrada_pedidos(
@@ -654,7 +953,7 @@ def renderizar_dar_entrada_pedidos() -> None:
                     f"salva: {erro_salvamento}"
                 )
         except AdicaoRecebimentoIndeterminadaError as erro_indeterminado:
-            st.session_state[CHAVE_ADICAO_RECEBIMENTO] = {
+            st.session_state[chave_adicao] = {
                 "arquivos": identificador_arquivos,
                 "adicionados": sorted(ctes_adicionados),
                 "incertos": sorted(ctes_incerto | set(ctes_para_adicionar)),
@@ -683,5 +982,5 @@ def renderizar_dar_entrada_pedidos() -> None:
         data=arquivo_excel.getvalue(),
         file_name="dar_entrada_em_pedidos.xlsx",
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        key="dar_entrada_pedidos_baixar_conferencia",
+        key=f"dar_entrada_pedidos_baixar_conferencia_{modo_entrada}",
     )

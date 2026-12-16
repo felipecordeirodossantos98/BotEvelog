@@ -1660,7 +1660,9 @@
     "supervisao@montenegroexpress.com.br"
   ],
   "HB GOVERNADOR VALADARES 02": [],
-  "LM BELO HORIZONTE 01": [],
+  "LM BELO HORIZONTE 01": [
+    "foco.bhz@jadlog.com.br "
+  ],
   "LM BELO HORIZONTE 04": [
     "cristianeaguiar.bhz@jadlog.com.br"
   ],
@@ -1889,5 +1891,11 @@
   "ML MOGI DAS CRUZES 01": [
     "lelaflor369@gmail.com"
   ],
-  "ML SAO PAULO 20": []
+  "ML SAO PAULO 20": [],
+  "CO BELO HORIZONTE 04": [
+    "fgfgplog.bhz@jadlog.com.br"
+  ],
+  "CO CAMPO GRANDE 02 FL": [
+    "bertuzzo.cgr@jadlog.com.br"
+  ]
 }

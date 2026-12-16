@@ -59,6 +59,7 @@ class FilaRomaneiosEmissao:
                     triagem TEXT NOT NULL,
                     rota TEXT NOT NULL,
                     codigo_unidade TEXT NOT NULL DEFAULT '',
+                    tomador TEXT NOT NULL DEFAULT '',
                     destino TEXT NOT NULL,
                     uf TEXT NOT NULL,
                     cidade TEXT NOT NULL,
@@ -127,6 +128,11 @@ class FilaRomaneiosEmissao:
             if "codigo_unidade" not in colunas_etiquetas:
                 conexao.execute(
                     "ALTER TABLE etiquetas ADD COLUMN codigo_unidade "
+                    "TEXT NOT NULL DEFAULT ''"
+                )
+            if "tomador" not in colunas_etiquetas:
+                conexao.execute(
+                    "ALTER TABLE etiquetas ADD COLUMN tomador "
                     "TEXT NOT NULL DEFAULT ''"
                 )
             migracao_manual = conexao.execute(
@@ -342,6 +348,7 @@ class FilaRomaneiosEmissao:
                             "palete_origem": _texto(linha.get("Palete de origem")),
                             "triagem": _texto(linha.get("Triagem")),
                             "rota": _texto(linha.get("Rota")),
+                            "tomador": _texto(linha.get("Tomador")),
                             "destino": _texto(linha.get("Destino")),
                             "uf": _texto(linha.get("UF")),
                             "cidade": _texto(linha.get("Cidade")),
@@ -421,6 +428,7 @@ class FilaRomaneiosEmissao:
                                 "UPDATE etiquetas SET "
                                 "cte = COALESCE(NULLIF(?, ''), cte), "
                                 "cte_base = COALESCE(NULLIF(?, ''), cte_base), "
+                                "tomador = COALESCE(NULLIF(?, ''), tomador), "
                                 "triagem = COALESCE(NULLIF(?, ''), triagem), "
                                 "rota = COALESCE(NULLIF(?, ''), rota), "
                                 "destino = COALESCE(NULLIF(?, ''), destino), "
@@ -431,6 +439,7 @@ class FilaRomaneiosEmissao:
                                     "WHERE etiqueta = ?",
                                     (
                                         dados["cte"], dados["cte_base"],
+                                        dados["tomador"],
                                         dados["triagem"], dados["rota"],
                                         dados["destino"], dados["uf"], dados["cidade"],
                                         dados["volumes_sistema"], dados["status"], etiqueta,
@@ -443,12 +452,12 @@ class FilaRomaneiosEmissao:
                             "INSERT INTO etiquetas ("
                             "etiqueta, shipment_id, cte, cte_base, rua, "
                             "palete_origem, triagem, "
-                            "rota, destino, uf, cidade, volumes_sistema, status, origem, "
+                            "rota, tomador, destino, uf, cidade, volumes_sistema, status, origem, "
                             "arquivo_origem, importado_em"
                             ") VALUES ("
                             ":etiqueta, :shipment_id, :cte, :cte_base, :rua, "
                             ":palete_origem, :triagem, "
-                            ":rota, :destino, :uf, :cidade, :volumes_sistema, :status, :origem, "
+                            ":rota, :tomador, :destino, :uf, :cidade, :volumes_sistema, :status, :origem, "
                             ":arquivo_origem, :importado_em"
                             ")",
                             dados,
