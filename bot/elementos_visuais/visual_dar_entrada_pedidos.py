@@ -19,6 +19,7 @@ from automacoes.dar_entrada_pedidos import (
     gerar_etiquetas_faltantes,
     montar_base_pedidos,
     normalizar_numeros_romaneio,
+    PADRAO_ETIQUETA,
     salvar_base_entrada_pedidos,
 )
 from automacoes.gerar_romaneios import (
@@ -30,7 +31,8 @@ from automacoes.gerar_romaneios import (
 from servicos.fraction import (
     CredenciaisFractionInvalidasError,
     consultar_ctes_por_etiquetas_fraction,
-    consultar_shipments_no_fraction,
+    consultar_ctes_unitarios_no_fraction,
+    consultar_shipments_com_cte_no_fraction,
 )
 from servicos.fila_romaneios_emissao import FilaRomaneiosEmissao
 from servicos.romaneios_finalizados import sincronizar_shipments_finalizados
@@ -55,6 +57,20 @@ CHAVE_RESULTADO = "visual_dar_entrada_pedidos_resultado"
 CHAVE_CONFIRMACOES_DIVERGENCIAS = "visual_dar_entrada_pedidos_confirmacoes"
 CHAVE_ADICAO_RECEBIMENTO = "visual_dar_entrada_pedidos_processados_v2"
 CHAVE_ETIQUETAS_DRIVE = "visual_dar_entrada_pedidos_etiquetas_drive"
+
+
+def _cte_base_por_volume_devolucao(cte: str, etiquetas: list[str]) -> str:
+    """Remove o sufixo de volume quando a consulta já retornou CTE-volume."""
+    cte = str(cte).strip()
+    for etiqueta in etiquetas:
+        encontrado = PADRAO_ETIQUETA.fullmatch(etiqueta.strip())
+        if (
+            encontrado
+            and len(cte) > 14
+            and cte.endswith(f"{int(encontrado.group(2)):03d}")
+        ):
+            return cte[:-3]
+    return cte
 
 
 def _montar_tabela_pedidos_drive_entrada(
@@ -82,6 +98,7 @@ def _montar_tabela_pedidos_drive_entrada(
         "CTE",
         "ShipmentId",
         "Tomador",
+        "Unidade Emissão",
         "Etiquetas do pedido",
         "Status atual",
         "Volumes Sistema",
@@ -106,6 +123,7 @@ def _montar_tabela_pedidos_drive_entrada(
             ctes,
             log=log,
             pasta_temporaria=Path(pasta),
+            incluir_unidade_emissao=True,
         )
 
     etiquetas_por_pedido: dict[str, list[tuple[str, str]]] = defaultdict(list)
@@ -120,42 +138,124 @@ def _montar_tabela_pedidos_drive_entrada(
             )
             dados_performance_por_pedido[shipment_id].append(dados_cte)
 
-    shipments = list(etiquetas_por_pedido)
-    dados_fraction = consultar_shipments_no_fraction(shipments, log=log)
-    shipments_sem_cte_por_etiqueta = [
+    shipments_com_cte_faltante = [
         shipment_id
         for shipment_id, pares in etiquetas_por_pedido.items()
         if any(not cte.strip() for _, cte in pares)
     ]
-    ctes_base_fallback = list(dict.fromkeys(
-        str(dados_fraction.get(shipment_id, {}).get("CTE", "")).strip()
-        for shipment_id in shipments_sem_cte_por_etiqueta
-        if str(dados_fraction.get(shipment_id, {}).get("CTE", "")).strip()
+    dados_resgate_por_shipment = consultar_shipments_com_cte_no_fraction(
+        shipments_com_cte_faltante,
+        log=log,
+    )
+    ctes_resgatados = list(dict.fromkeys(
+        str(dados.get("CTE", "")).strip()
+        for dados in dados_resgate_por_shipment.values()
+        if str(dados.get("CTE", "")).strip()
     ))
-    performance_fallback: dict[str, dict[str, str]] = {}
-    if ctes_base_fallback:
+    performance_resgate: dict[str, dict[str, str]] = {}
+    if ctes_resgatados:
         with tempfile.TemporaryDirectory(
-            prefix="botevelog_performance_cte_base_"
+            prefix="botevelog_performance_cte_resgate_"
         ) as pasta:
-            performance_fallback = consultar_dados_performance_ctes(
-                ctes_base_fallback,
+            performance_resgate = consultar_dados_performance_ctes(
+                ctes_resgatados,
                 log=log,
                 pasta_temporaria=Path(pasta),
+                incluir_unidade_emissao=True,
             )
+
+    ctes_consulta = list(dict.fromkeys([
+        cte
+        for pares in etiquetas_por_pedido.values()
+        for _, cte in pares
+        if cte.strip()
+    ] + ctes_resgatados))
+    dados_fraction = consultar_ctes_unitarios_no_fraction(
+        ctes_consulta,
+        log=log,
+    )
 
     linhas: list[dict[str, object]] = []
     etiquetas_com_cte = 0
     for shipment_id, pares in etiquetas_por_pedido.items():
         etiquetas = list(dict.fromkeys(etiqueta for etiqueta, _ in pares))
-        ctes_por_etiqueta = [cte for _, cte in pares]
-        dados = dados_fraction.get(shipment_id, {})
-        cte = str(dados.get("CTE", "")).strip()
-        volumes_sistema = dados.get("Volumes Sistema")
+        dados_resgate = dados_resgate_por_shipment.get(shipment_id, {})
+        cte_resgatado = str(dados_resgate.get("CTE", "")).strip()
+        tinha_cte_faltante = any(not cte_etiqueta for _, cte_etiqueta in pares)
+        ctes_por_etiqueta = [cte_etiqueta for _, cte_etiqueta in pares]
+        ctes_mapeados = list(dict.fromkeys(
+            [cte_etiqueta for cte_etiqueta in ctes_por_etiqueta if cte_etiqueta]
+            + ([cte_resgatado] if cte_resgatado else [])
+        ))
+        consultas_cte = [
+            dados_fraction.get(cte_consulta, {})
+            for cte_consulta in ctes_mapeados
+        ]
+        dados = dados_resgate if dados_resgate.get("Volumes Sistema") is not None else (
+            consultas_cte[0] if consultas_cte else {}
+        )
+        cte = cte_resgatado or str(dados.get("CTE", "")).strip() or (
+            ctes_mapeados[0] if ctes_mapeados else ""
+        )
+        volumes_consultados = {
+            int(item["Volumes Sistema"])
+            for item in consultas_cte
+            if item.get("Volumes Sistema") is not None
+        }
+        unidades_emissao = {
+            str(item.get("Unidade Emissão", "")).strip()
+            for item in (
+                dados_performance_por_pedido[shipment_id]
+                + [performance_resgate.get(cte, {}) for cte in ctes_mapeados]
+            )
+            if str(item.get("Unidade Emissão", "")).strip()
+        }
+        unidade_emissao = (
+            next(iter(unidades_emissao)) if len(unidades_emissao) == 1 else ""
+        )
+        todas_consultas_com_volume = (
+            len(consultas_cte) == len(ctes_mapeados)
+            and all(item.get("Volumes Sistema") is not None for item in consultas_cte)
+        )
+        volumes_sistema = dados_resgate.get("Volumes Sistema")
+        if volumes_sistema is None:
+            volumes_sistema = (
+                next(iter(volumes_consultados))
+                if todas_consultas_com_volume and len(volumes_consultados) == 1
+                else None
+            )
+        if len(ctes_mapeados) > 1 and len(volumes_consultados) > 1:
+            log(
+                f"ShipmentId {shipment_id}: os CTEs associados às etiquetas "
+                "retornaram totais de volumes diferentes; o volume ficará "
+                "pendente para conferência."
+            )
         if volumes_sistema is not None:
             volumes_sistema = int(volumes_sistema)
-        if any(not cte.strip() for cte in ctes_por_etiqueta):
+        gerar_por_volume = tinha_cte_faltante
+        if (
+            not gerar_por_volume
+            and volumes_sistema is not None
+            and int(volumes_sistema) > 1
+            and len(ctes_por_etiqueta) == len(etiquetas)
+        ):
+            bases_cte = {
+                (
+                    valor[:-3]
+                    if len(valor) > 14
+                    and (encontrado := PADRAO_ETIQUETA.fullmatch(etiqueta.strip()))
+                    and valor.endswith(f"{int(encontrado.group(2)):03d}")
+                    else valor
+                )
+                for etiqueta, valor in zip(etiquetas, ctes_por_etiqueta)
+                if valor
+            }
+            gerar_por_volume = len(bases_cte) == 1
+            if gerar_por_volume:
+                cte = next(iter(bases_cte))
+        if gerar_por_volume:
             ctes_gerados = gerar_ctes_para_entrada(
-                cte,
+                _cte_base_por_volume_devolucao(cte, etiquetas),
                 etiquetas,
                 volumes_sistema,
             ).splitlines()
@@ -171,10 +271,9 @@ def _montar_tabela_pedidos_drive_entrada(
                 if indice < len(ctes_por_etiqueta)
                 else ""
             )
-            dados_fallback = performance_fallback.get(cte, {})
             status = (
                 str(dados_cte.get("Status", "")).strip()
-                or str(dados_fallback.get("Status", "")).strip()
+                or str(performance_resgate.get(cte, {}).get("Status", "")).strip()
                 or "SEM STATUS"
             )
             chave_status = cte_status or cte_etiqueta or "CTE NÃO LOCALIZADO"
@@ -191,6 +290,7 @@ def _montar_tabela_pedidos_drive_entrada(
             "CTE": cte,
             "ShipmentId": shipment_id,
             "Tomador": str(dados.get("Tomador", "")).strip(),
+            "Unidade Emissão": unidade_emissao,
             "Etiquetas do pedido": "\n".join(etiquetas),
             "Status atual": status_atual,
             "Volumes Sistema": volumes_sistema,
@@ -734,6 +834,45 @@ def _renderizar_fluxo_entrada_pedidos(
                 tabela_para_entrada.at[indice, "CTEs para dar entrada"] = ""
                 situacoes.append("CTE NÃO LOCALIZADO")
                 continue
+            sequencias = [
+                int(encontrado.group(2))
+                for etiqueta in str(linha["Etiquetas do pedido"]).splitlines()
+                if (encontrado := PADRAO_ETIQUETA.fullmatch(etiqueta.strip()))
+            ]
+            ctes_ja_complementados = (
+                len(sequencias) == len(ctes_por_etiqueta)
+                and all(
+                    len(cte) > 14 and cte.endswith(f"{sequencia:03d}")
+                    for cte, sequencia in zip(ctes_por_etiqueta, sequencias)
+                )
+            )
+            if (
+                int(volumes_sistema) > 1
+                and len(set(ctes_por_etiqueta)) == 1
+                and not ctes_ja_complementados
+            ):
+                ctes_por_volume = gerar_ctes_para_entrada(
+                    _cte_base_por_volume_devolucao(
+                        ctes_por_etiqueta[0],
+                        [
+                            etiqueta.strip()
+                            for etiqueta in str(
+                                linha["Etiquetas do pedido"]
+                            ).splitlines()
+                            if etiqueta.strip()
+                        ],
+                    ),
+                    [
+                        etiqueta.strip()
+                        for etiqueta in str(linha["Etiquetas do pedido"]).splitlines()
+                        if etiqueta.strip()
+                    ],
+                    int(volumes_sistema),
+                ).splitlines()
+                if len(ctes_por_volume) == quantidade_etiquetas:
+                    tabela_para_entrada.at[indice, "CTEs para dar entrada"] = (
+                        "\n".join(ctes_por_volume)
+                    )
 
         divergente = (
             int(volumes_sistema) != int(linha["Volumes Etiquetas"])
@@ -855,6 +994,7 @@ def _renderizar_fluxo_entrada_pedidos(
                 tabela_fila_entrada = preparar_tabela_entrada_para_fila(
                     tabela_para_entrada,
                     ctes_confirmados,
+                    devolucao=usar_base_drive_entrada,
                     log=log,
                 )
                 if tabela_fila_entrada.empty:
@@ -964,22 +1104,23 @@ def _renderizar_fluxo_entrada_pedidos(
             log(f"Erro: {type(erro_execucao).__name__}: {erro_execucao}")
             error(f"A entrada dos CTEs foi interrompida: {erro_execucao}")
 
-    arquivo_excel = BytesIO()
-    with pd.ExcelWriter(arquivo_excel, engine="openpyxl") as escritor:
-        tabela_para_entrada.to_excel(
-            escritor,
-            index=False,
-            sheet_name="Conferencia",
+    if modo_entrada != "devolucoes":
+        arquivo_excel = BytesIO()
+        with pd.ExcelWriter(arquivo_excel, engine="openpyxl") as escritor:
+            tabela_para_entrada.to_excel(
+                escritor,
+                index=False,
+                sheet_name="Conferencia",
+            )
+            pedidos_fora_para_entrada.to_excel(
+                escritor,
+                index=False,
+                sheet_name="Fora dos romaneios",
+            )
+        st.download_button(
+            "Baixar conferência em Excel",
+            data=arquivo_excel.getvalue(),
+            file_name="dar_entrada_em_pedidos.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key=f"dar_entrada_pedidos_baixar_conferencia_{modo_entrada}",
         )
-        pedidos_fora_para_entrada.to_excel(
-            escritor,
-            index=False,
-            sheet_name="Fora dos romaneios",
-        )
-    st.download_button(
-        "Baixar conferência em Excel",
-        data=arquivo_excel.getvalue(),
-        file_name="dar_entrada_em_pedidos.xlsx",
-        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        key=f"dar_entrada_pedidos_baixar_conferencia_{modo_entrada}",
-    )

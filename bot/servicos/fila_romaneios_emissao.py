@@ -5,11 +5,14 @@ from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
 from pathlib import PurePosixPath
+import re
 import sqlite3
 from typing import Iterable
 import unicodedata
 
 import pandas as pd
+
+from utils.config import ARQUIVO_FILA_ROMANEIOS_DEVOLUCAO
 
 
 class FilaRomaneiosEmissao:
@@ -17,6 +20,10 @@ class FilaRomaneiosEmissao:
 
     def __init__(self, caminho: Path) -> None:
         self.caminho = Path(caminho)
+        self.eh_fila_devolucao = (
+            self.caminho.resolve()
+            == Path(ARQUIVO_FILA_ROMANEIOS_DEVOLUCAO).resolve()
+        )
         self.caminho.parent.mkdir(parents=True, exist_ok=True)
         self._inicializar()
 
@@ -134,6 +141,56 @@ class FilaRomaneiosEmissao:
                 conexao.execute(
                     "ALTER TABLE etiquetas ADD COLUMN tomador "
                     "TEXT NOT NULL DEFAULT ''"
+                )
+            if self.eh_fila_devolucao:
+                if "cte_entrada" not in colunas_etiquetas:
+                    conexao.execute(
+                        "ALTER TABLE etiquetas ADD COLUMN cte_entrada "
+                        "TEXT NOT NULL DEFAULT ''"
+                    )
+                    linhas_abertas = conexao.execute(
+                        "SELECT etiqueta, cte, cte_base, volumes_sistema "
+                        "FROM etiquetas WHERE estado = 'ABERTO'"
+                    ).fetchall()
+                    for linha in linhas_abertas:
+                        etiqueta = str(linha["etiqueta"] or "")
+                        cte = _texto(linha["cte"])
+                        cte_base = _texto(linha["cte_base"])
+                        volumes = linha["volumes_sistema"]
+                        encontrados = re.match(r"^\d{14}\$(\d{3})", etiqueta)
+                        cte_entrada = cte
+                        if (
+                            encontrados
+                            and volumes is not None
+                            and int(volumes) > 1
+                            and cte
+                            and len(cte) == len(cte_base)
+                            and cte == cte_base
+                        ):
+                            cte_entrada = f"{cte_base}{encontrados.group(1)}"
+                        conexao.execute(
+                            "UPDATE etiquetas SET cte_entrada = ? "
+                            "WHERE etiqueta = ?",
+                            (cte_entrada, etiqueta),
+                        )
+                if "unidade_emissao" not in colunas_etiquetas:
+                    conexao.execute(
+                        "ALTER TABLE etiquetas ADD COLUMN unidade_emissao "
+                        "TEXT NOT NULL DEFAULT ''"
+                    )
+                if "volumes_etiquetas" not in colunas_etiquetas:
+                    conexao.execute(
+                        "ALTER TABLE etiquetas ADD COLUMN volumes_etiquetas INTEGER"
+                    )
+                    conexao.execute(
+                        "UPDATE etiquetas SET volumes_etiquetas = ("
+                        "SELECT COUNT(*) FROM etiquetas AS grupo "
+                        "WHERE grupo.shipment_id = etiquetas.shipment_id) "
+                        "WHERE volumes_etiquetas IS NULL"
+                    )
+                conexao.execute(
+                    "UPDATE etiquetas SET unidade_emissao = rota "
+                    "WHERE unidade_emissao = '' AND rota != ''"
                 )
             migracao_manual = conexao.execute(
                 "SELECT valor FROM configuracoes_fila "
@@ -343,17 +400,24 @@ class FilaRomaneiosEmissao:
                             "etiqueta": etiqueta,
                             "shipment_id": _texto(linha.get("ShipmentId")),
                             "cte": cte_por_etiqueta.get(etiqueta, ""),
+                            "cte_entrada": cte_por_etiqueta.get(etiqueta, ""),
                             "cte_base": _texto(linha.get("CTE")),
                             "rua": _texto(linha.get("Rua")),
                             "palete_origem": _texto(linha.get("Palete de origem")),
                             "triagem": _texto(linha.get("Triagem")),
                             "rota": _texto(linha.get("Rota")),
                             "tomador": _texto(linha.get("Tomador")),
+                            "unidade_emissao": _texto(
+                                linha.get("Unidade Emissão")
+                            ),
                             "destino": _texto(linha.get("Destino")),
                             "uf": _texto(linha.get("UF")),
                             "cidade": _texto(linha.get("Cidade")),
                             "volumes_sistema": _inteiro_ou_none(
                                 linha.get("Volumes Sistema")
+                            ),
+                            "volumes_etiquetas": _inteiro_ou_none(
+                                linha.get("Volumes Etiquetas")
                             ),
                             "status": _texto(linha.get("Status")),
                             "origem": _texto(linha.get("Origem")),
@@ -424,44 +488,91 @@ class FilaRomaneiosEmissao:
                                     registrar_conflito(conexao, etiqueta, dados)
                                 continue
                             if existente["estado"] == "ABERTO":
-                                conexao.execute(
-                                "UPDATE etiquetas SET "
-                                "cte = COALESCE(NULLIF(?, ''), cte), "
-                                "cte_base = COALESCE(NULLIF(?, ''), cte_base), "
-                                "tomador = COALESCE(NULLIF(?, ''), tomador), "
-                                "triagem = COALESCE(NULLIF(?, ''), triagem), "
-                                "rota = COALESCE(NULLIF(?, ''), rota), "
-                                "destino = COALESCE(NULLIF(?, ''), destino), "
-                                "uf = COALESCE(NULLIF(?, ''), uf), "
-                                "cidade = COALESCE(NULLIF(?, ''), cidade), "
-                                "volumes_sistema = ?, "
-                                    "status = COALESCE(NULLIF(?, ''), status) "
-                                    "WHERE etiqueta = ?",
-                                    (
-                                        dados["cte"], dados["cte_base"],
-                                        dados["tomador"],
-                                        dados["triagem"], dados["rota"],
-                                        dados["destino"], dados["uf"], dados["cidade"],
-                                        dados["volumes_sistema"], dados["status"], etiqueta,
-                                    ),
-                                )
+                                if self.eh_fila_devolucao:
+                                    conexao.execute(
+                                        "UPDATE etiquetas SET "
+                                        "cte = COALESCE(NULLIF(?, ''), cte), "
+                                        "cte_entrada = COALESCE(NULLIF(?, ''), cte_entrada), "
+                                        "cte_base = COALESCE(NULLIF(?, ''), cte_base), "
+                                        "tomador = COALESCE(NULLIF(?, ''), tomador), "
+                                        "unidade_emissao = COALESCE(NULLIF(?, ''), unidade_emissao), "
+                                        "triagem = COALESCE(NULLIF(?, ''), triagem), "
+                                        "rota = COALESCE(NULLIF(?, ''), rota), "
+                                        "destino = COALESCE(NULLIF(?, ''), destino), "
+                                        "uf = COALESCE(NULLIF(?, ''), uf), "
+                                        "cidade = COALESCE(NULLIF(?, ''), cidade), "
+                                        "volumes_sistema = COALESCE(?, volumes_sistema), "
+                                        "volumes_etiquetas = COALESCE(?, volumes_etiquetas), "
+                                        "status = COALESCE(NULLIF(?, ''), status) "
+                                        "WHERE etiqueta = ?",
+                                        (
+                                            dados["cte"], dados["cte_entrada"], dados["cte_base"],
+                                            dados["tomador"], dados["unidade_emissao"],
+                                            dados["triagem"], dados["rota"],
+                                            dados["destino"], dados["uf"], dados["cidade"],
+                                            dados["volumes_sistema"],
+                                            dados["volumes_etiquetas"],
+                                            dados["status"], etiqueta,
+                                        ),
+                                    )
+                                else:
+                                    conexao.execute(
+                                        "UPDATE etiquetas SET "
+                                        "cte = COALESCE(NULLIF(?, ''), cte), "
+                                        "cte_base = COALESCE(NULLIF(?, ''), cte_base), "
+                                        "tomador = COALESCE(NULLIF(?, ''), tomador), "
+                                        "triagem = COALESCE(NULLIF(?, ''), triagem), "
+                                        "rota = COALESCE(NULLIF(?, ''), rota), "
+                                        "destino = COALESCE(NULLIF(?, ''), destino), "
+                                        "uf = COALESCE(NULLIF(?, ''), uf), "
+                                        "cidade = COALESCE(NULLIF(?, ''), cidade), "
+                                        "volumes_sistema = ?, "
+                                        "status = COALESCE(NULLIF(?, ''), status) "
+                                        "WHERE etiqueta = ?",
+                                        (
+                                            dados["cte"], dados["cte_base"],
+                                            dados["tomador"], dados["triagem"],
+                                            dados["rota"], dados["destino"],
+                                            dados["uf"], dados["cidade"],
+                                            dados["volumes_sistema"],
+                                            dados["status"], etiqueta,
+                                        ),
+                                    )
                             repetidos += 1
                             continue
 
-                        conexao.execute(
-                            "INSERT INTO etiquetas ("
-                            "etiqueta, shipment_id, cte, cte_base, rua, "
-                            "palete_origem, triagem, "
-                            "rota, tomador, destino, uf, cidade, volumes_sistema, status, origem, "
-                            "arquivo_origem, importado_em"
-                            ") VALUES ("
-                            ":etiqueta, :shipment_id, :cte, :cte_base, :rua, "
-                            ":palete_origem, :triagem, "
-                            ":rota, :tomador, :destino, :uf, :cidade, :volumes_sistema, :status, :origem, "
-                            ":arquivo_origem, :importado_em"
-                            ")",
-                            dados,
-                        )
+                        if self.eh_fila_devolucao:
+                            conexao.execute(
+                                "INSERT INTO etiquetas ("
+                                "etiqueta, shipment_id, cte, cte_base, rua, "
+                                "cte_entrada, palete_origem, triagem, rota, tomador, "
+                                "unidade_emissao, destino, uf, cidade, "
+                                "volumes_sistema, volumes_etiquetas, status, origem, "
+                                "arquivo_origem, importado_em"
+                                ") VALUES ("
+                                ":etiqueta, :shipment_id, :cte, :cte_base, :rua, "
+                                ":cte_entrada, :palete_origem, :triagem, :rota, :tomador, "
+                                ":unidade_emissao, :destino, :uf, :cidade, "
+                                ":volumes_sistema, :volumes_etiquetas, :status, :origem, "
+                                ":arquivo_origem, :importado_em"
+                                ")",
+                                dados,
+                            )
+                        else:
+                            conexao.execute(
+                                "INSERT INTO etiquetas ("
+                                "etiqueta, shipment_id, cte, cte_base, rua, "
+                                "palete_origem, triagem, rota, tomador, destino, "
+                                "uf, cidade, volumes_sistema, status, origem, "
+                                "arquivo_origem, importado_em"
+                                ") VALUES ("
+                                ":etiqueta, :shipment_id, :cte, :cte_base, :rua, "
+                                ":palete_origem, :triagem, :rota, :tomador, :destino, "
+                                ":uf, :cidade, :volumes_sistema, :status, :origem, "
+                                ":arquivo_origem, :importado_em"
+                                ")",
+                                dados,
+                            )
                         novos += 1
                         inseridas_nesta_importacao[etiqueta] = dados["shipment_id"]
 
@@ -696,6 +807,7 @@ class FilaRomaneiosEmissao:
         codigo: str,
         *,
         status: str,
+        todos_status: bool = False,
     ) -> int:
         """Atribui unidade/código aos pedidos selecionados na fila aberta."""
         shipments = list(dict.fromkeys(_texto(item) for item in shipment_ids))
@@ -720,18 +832,34 @@ class FilaRomaneiosEmissao:
                 status_alvo = [
                     _texto(linha["status"])
                     for linha in status_existentes
-                    if _chave(linha["status"]) == status_normalizado
+                    if todos_status
+                    or _chave(linha["status"]) == status_normalizado
                 ]
                 if not status_alvo:
                     conexao.commit()
                     return 0
                 status_placeholders = ", ".join("?" for _ in status_alvo)
-                cursor = conexao.execute(
-                    "UPDATE etiquetas SET rota = ?, codigo_unidade = ?, triagem = '' "
-                    f"WHERE estado = 'ABERTO' AND status IN ({status_placeholders}) "
-                    f"AND shipment_id IN ({placeholders})",
-                    [nome_unidade, codigo_unidade, *status_alvo, *shipments],
-                )
+                if self.eh_fila_devolucao:
+                    cursor = conexao.execute(
+                        "UPDATE etiquetas SET rota = ?, unidade_emissao = ?, "
+                        "codigo_unidade = ?, triagem = '' "
+                        f"WHERE estado = 'ABERTO' AND status IN ({status_placeholders}) "
+                        f"AND shipment_id IN ({placeholders})",
+                        [
+                            nome_unidade,
+                            nome_unidade,
+                            codigo_unidade,
+                            *status_alvo,
+                            *shipments,
+                        ],
+                    )
+                else:
+                    cursor = conexao.execute(
+                        "UPDATE etiquetas SET rota = ?, codigo_unidade = ?, triagem = '' "
+                        f"WHERE estado = 'ABERTO' AND status IN ({status_placeholders}) "
+                        f"AND shipment_id IN ({placeholders})",
+                        [nome_unidade, codigo_unidade, *status_alvo, *shipments],
+                    )
                 alteradas = max(cursor.rowcount, 0)
                 conexao.commit()
             except Exception:

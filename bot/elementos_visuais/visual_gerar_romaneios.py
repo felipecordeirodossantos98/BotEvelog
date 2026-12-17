@@ -48,6 +48,7 @@ from utils.config import (
     ARQUIVO_FILA_ROMANEIOS_ENTRADA,
     ARQUIVO_FILA_ROMANEIOS_DEVOLUCAO,
     RESULTADOS_ROMANEIOS,
+    RESULTADOS_ROMANEIOS_DEVOLUCAO,
 )
 from utils.logs import criar_logger_execucao
 
@@ -97,15 +98,19 @@ def _volume_divergente(linha: pd.Series) -> bool:
 
 def _montar_tabela_fila_persistida(
     fila: FilaRomaneiosEmissao,
+    *,
+    incluir_todos_status: bool = False,
 ) -> pd.DataFrame:
     etiquetas_abertas = fila.carregar_etiquetas_abertas()
     colunas = (
         ["Rua", "Palete de origem"]
         + COLUNAS_RESULTADO[:3]
         + ["Tomador"]
+        + (["Unidade Emissão"] if fila.eh_fila_devolucao else [])
+        + (["CTE de entrada"] if fila.eh_fila_devolucao else [])
         + ["CTEs para romaneio"]
         + COLUNAS_RESULTADO[3:-2]
-        + ["UF", "Cidade"]
+        + ([] if fila.eh_fila_devolucao else ["UF", "Cidade"])
         + COLUNAS_RESULTADO[-2:]
         + [
             "CTEs por etiqueta",
@@ -142,13 +147,37 @@ def _montar_tabela_fila_persistida(
                 else 0
             ),
         )
+        coluna_cte_persistido = (
+            "cte_entrada" if fila.eh_fila_devolucao else "cte"
+        )
         cte_por_etiqueta = {
-            str(linha["etiqueta"]): str(linha["cte"] or "").strip()
+            str(linha["etiqueta"]): str(
+                linha[coluna_cte_persistido] or linha["cte"] or ""
+            ).strip()
             for _, linha in grupo.iterrows()
         }
         ctes_por_etiqueta = [cte_por_etiqueta.get(etiqueta, "") for etiqueta in etiquetas]
         ctes_do_pedido = list(dict.fromkeys(cte for cte in ctes_por_etiqueta if cte))
         volume_sistema = None
+        if fila.eh_fila_devolucao:
+            volume_sistema = next(
+                (
+                    int(valor)
+                    for valor in grupo["volumes_sistema"].tolist()
+                    if pd.notna(valor)
+                ),
+                None,
+            )
+        volumes_etiquetas = len(etiquetas)
+        if fila.eh_fila_devolucao:
+            volumes_etiquetas = next(
+                (
+                    int(valor)
+                    for valor in grupo["volumes_etiquetas"].tolist()
+                    if pd.notna(valor)
+                ),
+                len(etiquetas),
+            )
         shipment_id = str(primeira_preenchida("shipment_id"))
         status_pedido = str(primeira_preenchida("status") or "")
         ctes_base = [
@@ -159,66 +188,107 @@ def _montar_tabela_fila_persistida(
         cte = ctes_base[0] if ctes_base else (
             ctes_do_pedido[0] if ctes_do_pedido else ""
         )
-        linhas.append(
-            {
-                "Rua": str(primeira_preenchida("rua") or ""),
-                "Palete de origem": "; ".join(
-                    dict.fromkeys(
-                        valor.strip()
-                        for valor in grupo["palete_origem"].astype(str)
-                        if valor.strip()
-                    )
-                ),
-                "CTE": cte,
-                "ShipmentId": shipment_id,
-                "Tomador": str(primeira_preenchida("tomador") or ""),
-                "Etiquetas do pedido": "\n".join(etiquetas),
-                "Volumes Sistema": volume_sistema,
-                "Volumes Etiquetas": len(etiquetas),
-                "Etiquetas faltantes": "",
-                "CTEs para dar entrada": "\n".join(ctes_do_pedido),
-                "CTEs por etiqueta": "\n".join(ctes_por_etiqueta),
-                "CTEs para romaneio": (
-                    "\n".join(ctes_do_pedido)
-                    if _normalizar_rota(status_pedido) == "ENTRADA"
-                    else ""
-                ),
-                "UF": str(primeira_preenchida("uf") or ""),
-                "Cidade": str(primeira_preenchida("cidade") or ""),
-                "Destino": str(primeira_preenchida("destino") or ""),
-                "Manifesto": "",
-                "Triagem": str(primeira_preenchida("triagem") or ""),
-                "Rota": str(primeira_preenchida("rota") or ""),
-                "Código unidade": str(primeira_preenchida("codigo_unidade") or ""),
-                "Origem": str(primeira_preenchida("origem") or ""),
-                "Status": status_pedido,
-            }
-        )
+        dados_pedido = {
+            "Rua": str(primeira_preenchida("rua") or ""),
+            "Palete de origem": "; ".join(
+                dict.fromkeys(
+                    valor.strip()
+                    for valor in grupo["palete_origem"].astype(str)
+                    if valor.strip()
+                )
+            ),
+            "CTE": cte,
+            "ShipmentId": shipment_id,
+            "Tomador": str(primeira_preenchida("tomador") or ""),
+            "Etiquetas do pedido": "\n".join(etiquetas),
+            "Volumes Sistema": volume_sistema,
+            "Volumes Etiquetas": volumes_etiquetas,
+            "Etiquetas faltantes": "",
+            "CTEs para dar entrada": "\n".join(ctes_do_pedido),
+            "CTE de entrada": "\n".join(ctes_do_pedido),
+            "CTEs por etiqueta": "\n".join(ctes_por_etiqueta),
+            "CTEs para romaneio": (
+                "\n".join(ctes_do_pedido)
+                if incluir_todos_status
+                or _normalizar_rota(status_pedido) == "ENTRADA"
+                else ""
+            ),
+            "Destino": str(primeira_preenchida("destino") or ""),
+            "Manifesto": "",
+            "Triagem": str(primeira_preenchida("triagem") or ""),
+            "Rota": str(primeira_preenchida("rota") or ""),
+            "Código unidade": str(primeira_preenchida("codigo_unidade") or ""),
+            "Origem": str(primeira_preenchida("origem") or ""),
+            "Status": status_pedido,
+        }
+        if fila.eh_fila_devolucao:
+            dados_pedido["Unidade Emissão"] = str(
+                primeira_preenchida("unidade_emissao")
+                or primeira_preenchida("rota")
+                or "Não definida"
+            )
+        else:
+            dados_pedido["UF"] = str(primeira_preenchida("uf") or "")
+            dados_pedido["Cidade"] = str(primeira_preenchida("cidade") or "")
+        linhas.append(dados_pedido)
 
     return pd.DataFrame(linhas, columns=colunas)
 
 
-def _montar_df_ctes_volume_fila(tabela: pd.DataFrame) -> pd.DataFrame:
+def _montar_df_ctes_volume_fila(
+    tabela: pd.DataFrame,
+    *,
+    devolucao: bool = False,
+) -> pd.DataFrame:
     linhas = []
     for _, pedido in tabela.iterrows():
         cte_base = str(pedido.get("CTE", "") or "").strip()
-        uf = str(pedido.get("UF", "") or "").strip()
-        cidade = str(pedido.get("Cidade", "") or "").strip()
         ctes_volume = [
             cte.strip()
             for cte in str(pedido.get("CTEs para romaneio", "") or "").splitlines()
             if cte.strip()
         ]
+        volumes = pedido.get("Volumes Etiquetas")
+        volumes = len(ctes_volume) if pd.isna(volumes) else int(volumes)
         for cte_volume in ctes_volume:
-            linhas.append(
-                {
-                    "CTE": cte_base,
-                    "CTE Volume": cte_volume,
-                    "UF": uf,
-                    "Cidade": cidade,
-                }
-            )
-    return pd.DataFrame(linhas, columns=["CTE", "CTE Volume", "UF", "Cidade"])
+            linha = {
+                "CTE": cte_base,
+                "CTE Volume": cte_volume,
+                "CTE de entrada": cte_volume,
+            }
+            if devolucao:
+                linha.update(
+                    {
+                        "Volumes Sistema": pedido.get("Volumes Sistema"),
+                        "Volumes Etiquetas": volumes,
+                        "Tomador": str(pedido.get("Tomador", "") or "").strip(),
+                        "Unidade Emissão": (
+                            str(pedido.get("Unidade Emissão", "") or "").strip()
+                            or "Não definida"
+                        ),
+                    }
+                )
+            else:
+                linha.update(
+                    {
+                        "UF": str(pedido.get("UF", "") or "").strip(),
+                        "Cidade": str(pedido.get("Cidade", "") or "").strip(),
+                    }
+                )
+            linhas.append(linha)
+    colunas = (
+        [
+            "CTE",
+                "CTE de entrada",
+            "Volumes Sistema",
+            "Volumes Etiquetas",
+            "Tomador",
+            "Unidade Emissão",
+        ]
+        if devolucao
+        else ["CTE", "CTE Volume", "UF", "Cidade"]
+    )
+    return pd.DataFrame(linhas, columns=colunas)
 
 
 def _extrair_ctes_ignorados(grupos_ignorados: list[str]) -> list[str]:
@@ -586,9 +656,10 @@ def _renderizar_atualizacao_fila_entrada(
     arquivo_fila: Path,
     sufixo_chave: str,
 ) -> None:
+    eh_fila_devolucao = sufixo_chave == "entrada_devolucao"
     nome_fila = (
         "Entrada de devolução"
-        if sufixo_chave == "entrada_devolucao"
+        if eh_fila_devolucao
         else "Entrada"
     )
     atualizar = st.button(
@@ -659,7 +730,8 @@ def _renderizar_atualizacao_fila_entrada(
                         cte_base = cte
                     shipment_id = str(linha.get("shipment_id", "")).strip()
                     if (
-                        status_atual in {"ENTRADA", "TRANSFERENCIA"}
+                        not eh_fila_devolucao
+                        and status_atual in {"ENTRADA", "TRANSFERENCIA"}
                         and str(cte_base).strip() in ctes_transferidos
                         and shipment_id
                     ):
@@ -729,18 +801,25 @@ def _renderizar_atualizacao_fila_entrada(
         },
         key=_normalizar_rota,
     )
-    resumo_status_fila = (
-        f"{len(ctes_status_entrada)} CTE(s) com status ENTRADA permanecem na aba; "
-        f"{len(ctes_outro_status)} com outro status ficam ocultos"
-        + (
-            f" ({', '.join(status_fora_da_fila)})"
-            if status_fora_da_fila
-            else ""
+    eh_fila_devolucao = sufixo_chave == "entrada_devolucao"
+    if eh_fila_devolucao:
+        resumo_status_fila = (
+            "Os pedidos permanecem disponíveis nesta fila independentemente "
+            "do status na Performance."
         )
-        + "."
-    )
+    else:
+        resumo_status_fila = (
+            f"{len(ctes_status_entrada)} CTE(s) com status ENTRADA permanecem na aba; "
+            f"{len(ctes_outro_status)} com outro status ficam ocultos"
+            + (
+                f" ({', '.join(status_fora_da_fila)})"
+                if status_fora_da_fila
+                else ""
+            )
+            + "."
+        )
     log(
-        f"Fila Entrada atualizada: {len(dados_por_cte)}/{len(ctes_abertos)} "
+        f"Fila {nome_fila} atualizada: {len(dados_por_cte)}/{len(ctes_abertos)} "
         f"CTE(s) retornaram dados; {etiquetas_atualizadas} etiqueta(s) "
         "tiveram dados alterados no SQLite. "
         f"{resumo_status_fila}"
@@ -778,7 +857,7 @@ def _filtrar_localidades_sincronizadas(
     campos_fonte: dict[str, str] | None = None,
 ) -> pd.DataFrame:
     campos_fonte = campos_fonte or {}
-    valores: dict[str, str] = {}
+    valores: dict[str, str | list[str]] = {}
     colunas = st.columns([1] * len(campos) + [3])
     for campo, coluna_ui in zip(campos, colunas[:len(campos)]):
         campo_fonte = campos_fonte.get(campo, campo)
@@ -788,9 +867,16 @@ def _filtrar_localidades_sincronizadas(
                 continue
             outro_campo_fonte = campos_fonte.get(outro_campo, outro_campo)
             selecionado = st.session_state.get(
-                f"{chave_widget}_filtro_{outro_campo.casefold()}", "Todos"
+                f"{chave_widget}_filtro_{outro_campo.casefold()}",
+                [] if outro_campo == "Tomador" else "Todos",
             )
-            if selecionado != "Todos":
+            if isinstance(selecionado, list) and selecionado:
+                candidatas = candidatas.loc[
+                    candidatas[outro_campo_fonte]
+                    .map(_valor_filtro_localidade)
+                    .isin(selecionado)
+                ]
+            elif selecionado != "Todos" and not isinstance(selecionado, list):
                 candidatas = candidatas.loc[
                     candidatas[outro_campo_fonte].map(_valor_filtro_localidade)
                     == selecionado
@@ -803,15 +889,36 @@ def _filtrar_localidades_sincronizadas(
             ),
         ]
         chave = f"{chave_widget}_filtro_{campo.casefold()}"
-        if st.session_state.get(chave, "Todos") not in opcoes:
+        if campo == "Tomador":
+            selecionados_atuais = st.session_state.get(chave, [])
+            if not isinstance(selecionados_atuais, list):
+                selecionados_atuais = []
+            st.session_state[chave] = [
+                valor for valor in selecionados_atuais if valor in opcoes
+            ]
+        elif st.session_state.get(chave, "Todos") not in opcoes:
             st.session_state[chave] = "Todos"
         with coluna_ui:
-            valores[campo] = st.selectbox(campo, opcoes, key=chave)
+            if campo == "Tomador":
+                valores[campo] = st.multiselect(
+                    campo,
+                    opcoes[1:],
+                    key=chave,
+                    placeholder="Todos",
+                )
+            else:
+                valores[campo] = st.selectbox(campo, opcoes, key=chave)
 
     filtrada = tabela
     for campo, selecionado in valores.items():
-        if selecionado != "Todos":
-            campo_fonte = campos_fonte.get(campo, campo)
+        campo_fonte = campos_fonte.get(campo, campo)
+        if isinstance(selecionado, list):
+            if selecionado:
+                filtrada = filtrada.loc[
+                    filtrada[campo_fonte].map(_valor_filtro_localidade)
+                    .isin(selecionado)
+                ]
+        elif selecionado != "Todos":
             filtrada = filtrada.loc[
                 filtrada[campo_fonte].map(_valor_filtro_localidade) == selecionado
             ]
@@ -830,6 +937,7 @@ def _renderizar_fila_romaneios(
 ) -> None:
     chave_resultado = f"{CHAVE_RESULTADO}_{sufixo_chave}"
     chave_widget = f"gerar_romaneios_{sufixo_chave}"
+    eh_fila_devolucao = sufixo_chave == "entrada_devolucao"
 
     if mostrar_sincronizacao:
         _renderizar_atualizacao_fila(
@@ -839,34 +947,48 @@ def _renderizar_fila_romaneios(
             sufixo_chave,
             sincronizacao_disponivel,
         )
-    else:
+    elif not eh_fila_devolucao:
         _renderizar_atualizacao_fila_entrada(arquivo_fila, sufixo_chave)
         st.caption(
             f"Esta fila de {termo_nome.casefold()} é preenchida automaticamente "
             "após a entrada dos pedidos."
         )
     fila = FilaRomaneiosEmissao(arquivo_fila)
-    tabela = _montar_tabela_fila_persistida(fila)
-    if not tabela.empty and "Status" in tabela.columns:
+    tabela = _montar_tabela_fila_persistida(
+        fila,
+        incluir_todos_status=eh_fila_devolucao,
+    )
+    if not eh_fila_devolucao and not tabela.empty and "Status" in tabela.columns:
         tabela = tabela.loc[
             tabela["Status"].fillna("").map(
                 lambda valor: _normalizar_rota(valor) == status_fila
             )
         ].copy()
     etiquetas_conflito = fila.carregar_etiquetas_conflito()
-    if not etiquetas_conflito.empty and "Status" in etiquetas_conflito.columns:
+    if (
+        not eh_fila_devolucao
+        and not etiquetas_conflito.empty
+        and "Status" in etiquetas_conflito.columns
+    ):
         etiquetas_conflito = etiquetas_conflito.loc[
             etiquetas_conflito["Status"].fillna("").map(
                 lambda valor: _normalizar_rota(valor) == status_fila
             )
         ].copy()
-    tabela_status_aberto = tabela.loc[
-        tabela["Status"].fillna("").map(
-            lambda valor: _normalizar_rota(valor) == status_fila
+    tabela_status_aberto = (
+        tabela.copy()
+        if eh_fila_devolucao
+        else tabela.loc[
+            tabela["Status"].fillna("").map(
+                lambda valor: _normalizar_rota(valor) == status_fila
+            )
+        ]
+    )
+    if status_fila == "ENTRADA" and not eh_fila_devolucao:
+        df_ctes_volume = _montar_df_ctes_volume_fila(
+            tabela_status_aberto,
+            devolucao=eh_fila_devolucao,
         )
-    ]
-    if status_fila == "ENTRADA":
-        df_ctes_volume = _montar_df_ctes_volume_fila(tabela_status_aberto)
         if not df_ctes_volume.empty:
             sufixo_relatorio = (
                 "devolucao" if sufixo_chave == "entrada_devolucao" else "entrada"
@@ -1046,7 +1168,7 @@ def _renderizar_fila_romaneios(
         success(resultado_atual["resumo_envio"])
 
     divergencias = tabela[tabela.apply(_volume_divergente, axis=1)]
-    if not divergencias.empty:
+    if not eh_fila_devolucao and not divergencias.empty:
         warning(
             f"{len(divergencias)} pedido(s) têm divergência entre Volume e "
             "etiquetas. Confirme os pedidos que devem entrar na fila de envio."
@@ -1097,16 +1219,17 @@ def _renderizar_fila_romaneios(
             )
 
     tabela_envio = tabela.copy()
-    confirmacoes = set(resultado_atual.get("confirmacoes", []))
-    for indice, linha in tabela_envio.iterrows():
-        token_confirmacao = (
-            f"{linha.get('Rua', 'Sem rua')}\0"
-            f"{linha.get('Palete de origem', 'Sem palete')}\0"
-            f"{linha['ShipmentId']}\0"
-            f"{linha.get('Etiquetas do pedido', '')}"
-        )
-        if _volume_divergente(linha) and token_confirmacao not in confirmacoes:
-            tabela_envio.at[indice, "CTEs para dar entrada"] = ""
+    if not eh_fila_devolucao:
+        confirmacoes = set(resultado_atual.get("confirmacoes", []))
+        for indice, linha in tabela_envio.iterrows():
+            token_confirmacao = (
+                f"{linha.get('Rua', 'Sem rua')}\0"
+                f"{linha.get('Palete de origem', 'Sem palete')}\0"
+                f"{linha['ShipmentId']}\0"
+                f"{linha.get('Etiquetas do pedido', '')}"
+            )
+            if _volume_divergente(linha) and token_confirmacao not in confirmacoes:
+                tabela_envio.at[indice, "CTEs para dar entrada"] = ""
 
     coluna_ctes_romaneio = (
         "CTEs para romaneio"
@@ -1127,11 +1250,12 @@ def _renderizar_fila_romaneios(
             if sufixo_chave == "entrada_devolucao"
             else ("UF", "Cidade", "Destino")
         )
-        campos_fonte = (
-            {"Unidade Emissão": "Rota"}
+        coluna_exibicao_cte = (
+            "CTE de entrada"
             if sufixo_chave == "entrada_devolucao"
-            else {}
+            else coluna_ctes_romaneio
         )
+        campos_fonte = {}
         tabela_manual = _filtrar_localidades_sincronizadas(
             tabela_envio,
             chave_widget,
@@ -1140,10 +1264,11 @@ def _renderizar_fila_romaneios(
         )
         st.markdown("#### Pedidos para gerar romaneio")
         filtros_texto = ", ".join(campos_filtro)
-        st.caption(
-            f"Filtre por {filtros_texto}, marque os pedidos, escolha a unidade "
-            "Fraction e clique em Gerar romaneio."
-        )
+        if not eh_fila_devolucao:
+            st.caption(
+                f"Filtre por {filtros_texto}, marque os pedidos, escolha a unidade "
+                "Fraction e clique em Gerar romaneio."
+            )
         tabela_editor = pd.DataFrame(
             {
                 "Selecionar": False,
@@ -1152,23 +1277,50 @@ def _renderizar_fila_romaneios(
                     if status_fila != "ENTRADA"
                     else {}
                 ),
-                "Palete de origem": tabela_manual["Palete de origem"],
+                **(
+                    {"Palete de origem": tabela_manual["Palete de origem"]}
+                    if not eh_fila_devolucao
+                    else {}
+                ),
                 "CTE": tabela_manual["CTE"],
                 "ShipmentId": tabela_manual["ShipmentId"],
+                "Etiqueta": tabela_manual["Etiquetas do pedido"],
+                **(
+                    {
+                        "Volumes Sistema": tabela_manual["Volumes Sistema"],
+                        "Volumes Etiquetas": tabela_manual["Volumes Etiquetas"],
+                    }
+                    if eh_fila_devolucao
+                    else {}
+                ),
                 **(
                     {"Tomador": tabela_manual["Tomador"]}
                     if sufixo_chave == "entrada_devolucao"
                     else {}
                 ),
-                coluna_ctes_romaneio: tabela_manual[coluna_ctes_romaneio],
-                "UF": tabela_manual["UF"],
-                "Cidade": tabela_manual["Cidade"],
+                coluna_exibicao_cte: tabela_manual[
+                    "CTE de entrada"
+                    if sufixo_chave == "entrada_devolucao"
+                    else coluna_ctes_romaneio
+                ],
+                **(
+                    {
+                        "UF": tabela_manual["UF"],
+                        "Cidade": tabela_manual["Cidade"],
+                    }
+                    if sufixo_chave != "entrada_devolucao"
+                    else {}
+                ),
                 **(
                     {"Destino": tabela_manual["Destino"]}
                     if "Destino" in campos_filtro
                     else {}
                 ),
-                nome_coluna_unidade: tabela_manual["Rota"],
+                nome_coluna_unidade: (
+                    tabela_manual["Unidade Emissão"]
+                    if sufixo_chave == "entrada_devolucao"
+                    else tabela_manual["Rota"]
+                ),
                 "Status": tabela_manual["Status"],
             },
             index=tabela_manual.index,
@@ -1180,43 +1332,63 @@ def _renderizar_fila_romaneios(
                 for _, linha in tabela_manual.iterrows()
             ).encode("utf-8")
         ).hexdigest()[:12]
-        dados_editados = st.data_editor(
-            tabela_editor,
-            key=f"{chave_widget}_selecao_manual_{hash_tabela_manual}",
-            hide_index=True,
-            width="stretch",
-            num_rows="fixed",
-            disabled=[coluna for coluna in tabela_editor if coluna != "Selecionar"],
-            column_config={
-                "Selecionar": st.column_config.CheckboxColumn(
-                    "Selecionar", help="Marque os pedidos que entrarão nesta fila."
-                ),
-                "Rua": st.column_config.TextColumn("Rua", width="small"),
-                "CTE": st.column_config.TextColumn("CTE"),
-                "ShipmentId": st.column_config.TextColumn("ShipmentId"),
-                **(
-                    {"Tomador": st.column_config.TextColumn("Tomador")}
-                    if sufixo_chave == "entrada_devolucao"
-                    else {}
-                ),
-                coluna_ctes_romaneio: st.column_config.TextColumn(
-                    coluna_ctes_romaneio, width="large"
-                ),
-                "UF": st.column_config.TextColumn("UF", width="small"),
-                "Cidade": st.column_config.TextColumn("Cidade"),
-                **(
-                    {"Destino": st.column_config.TextColumn("Destino")}
-                    if "Destino" in campos_filtro
-                    else {}
-                ),
-                nome_coluna_unidade: st.column_config.TextColumn(
-                    nome_coluna_unidade
-                ),
-            },
-        )
-        shipments_selecionados = dados_editados.loc[
-            dados_editados["Selecionar"].fillna(False), "ShipmentId"
-        ].astype(str).str.strip().tolist()
+        if eh_fila_devolucao:
+            tabela_editor = tabela_editor.drop(columns=["Selecionar"])
+            st.dataframe(tabela_editor, hide_index=True, width="stretch")
+            shipments_selecionados = (
+                tabela_manual["ShipmentId"].astype(str).str.strip().tolist()
+            )
+        else:
+            dados_editados = st.data_editor(
+                tabela_editor,
+                key=f"{chave_widget}_selecao_manual_{hash_tabela_manual}",
+                hide_index=True,
+                width="stretch",
+                num_rows="fixed",
+                disabled=[
+                    coluna
+                    for coluna in tabela_editor
+                    if coluna != "Selecionar"
+                ],
+                column_config={
+                    "Selecionar": st.column_config.CheckboxColumn(
+                        "Selecionar",
+                        help="Marque os pedidos que entrarão nesta fila.",
+                    ),
+                    "Rua": st.column_config.TextColumn("Rua", width="small"),
+                    "CTE": st.column_config.TextColumn("CTE"),
+                    "ShipmentId": st.column_config.TextColumn("ShipmentId"),
+                    "Etiqueta": st.column_config.TextColumn(
+                        "Etiqueta",
+                        width="large",
+                    ),
+                    **(
+                        {
+                            "Volumes Sistema": st.column_config.NumberColumn(
+                                "Volumes Sistema"
+                            ),
+                            "Volumes Etiquetas": st.column_config.NumberColumn(
+                                "Volumes Etiquetas"
+                            ),
+                        }
+                        if eh_fila_devolucao
+                        else {}
+                    ),
+                    coluna_exibicao_cte: st.column_config.TextColumn(
+                        coluna_exibicao_cte,
+                        width="large",
+                    ),
+                    "UF": st.column_config.TextColumn("UF", width="small"),
+                    "Cidade": st.column_config.TextColumn("Cidade"),
+                    "Destino": st.column_config.TextColumn("Destino"),
+                    nome_coluna_unidade: st.column_config.TextColumn(
+                        nome_coluna_unidade
+                    ),
+                },
+            )
+            shipments_selecionados = dados_editados.loc[
+                dados_editados["Selecionar"].fillna(False), "ShipmentId"
+            ].astype(str).str.strip().tolist()
     unidades = carregar_destinos_fraction()
     unidade_por_opcao = {
         f"{unidade['nome']} · {unidade['codigo']}": unidade
@@ -1282,6 +1454,7 @@ def _renderizar_fila_romaneios(
                     unidade_selecionada["nome"],
                     unidade_selecionada["codigo"],
                     status=status_fila,
+                    todos_status=eh_fila_devolucao,
                 )
                 if not atribuidas:
                     raise RuntimeError(
@@ -1409,8 +1582,16 @@ def _renderizar_fila_romaneios(
                     f"em {identificacao_fila}."
                 )
 
-            pasta_execucao_pdf = RESULTADOS_ROMANEIOS / (
-                f"Execucao_{status_fila.title()}_"
+            pasta_resultados_romaneio = (
+                RESULTADOS_ROMANEIOS_DEVOLUCAO
+                if eh_fila_devolucao
+                else RESULTADOS_ROMANEIOS
+            )
+            nome_execucao_pdf = (
+                "Devolucao" if eh_fila_devolucao else status_fila.title()
+            )
+            pasta_execucao_pdf = pasta_resultados_romaneio / (
+                f"Execucao_{nome_execucao_pdf}_"
                 f"{datetime.now():%Y-%m-%d_%H-%M-%S-%f}"
             )
             tabela_execucao = tabela_grupo

@@ -159,28 +159,77 @@ def _consultar_shipment_id_fraction(
     page,
     shipment_id: str,
     log: Callable[[str], None],
+    tipo_consulta: str = "ShipmentId",
+    capturar_cte_da_tabela: bool = False,
 ) -> dict[str, object]:
-    """Consulta um ShipmentId e captura Conhecimento e total de Volumes."""
+    """Consulta um código e captura os dados necessários para a conferência."""
     page.get_by_role("link", name="Consultas").click()
     page.get_by_role("link", name="Pesquisar").click()
-    page.get_by_text(
-        re.compile(r"Shipp?ment\s*ID", flags=re.IGNORECASE)
-    ).first.click()
+    if tipo_consulta == "ShipmentId":
+        page.get_by_text(
+            re.compile(r"Shipp?ment\s*ID", flags=re.IGNORECASE)
+        ).first.click()
+    # A tela de pesquisa do Fraction abre no modo CTE por padrão, usado aqui
+    # quando a consulta unitária não é por ShipmentId.
     _aguardar_carregamento_consulta_fraction(page, log)
 
     campo_pesquisa = page.locator('[id="frmPesquisa:cte"]')
     campo_pesquisa.wait_for(state="visible", timeout=60_000)
     campo_pesquisa.fill(shipment_id)
     page.get_by_role("button", name="Processar").click()
-    log(f"ShipmentId {shipment_id}: pesquisa enviada.")
+    log(f"{tipo_consulta} {shipment_id}: pesquisa enviada.")
     _aguardar_carregamento_consulta_fraction(page, log)
+
+    if capturar_cte_da_tabela:
+        cabecalho_cte = page.get_by_role(
+            "columnheader",
+            name=re.compile(r"^Cte:", flags=re.IGNORECASE),
+        ).first
+        cabecalho_cte.wait_for(state="visible", timeout=30_000)
+        cabecalho_cte.click()
+        _aguardar_carregamento_consulta_fraction(page, log)
+        tabela = cabecalho_cte.locator("xpath=ancestor::table[1]")
+        cabecalhos = tabela.locator("thead tr").last.locator("th")
+        indice_cte = next(
+            (
+                indice
+                for indice in range(cabecalhos.count())
+                if cabecalhos.nth(indice).inner_text().strip().casefold() == "cte"
+            ),
+            None,
+        )
+        if indice_cte is None:
+            raise RuntimeError("A tabela de ShipmentId não contém a coluna Cte.")
+        ctes_encontrados = list(dict.fromkeys(
+            linha.locator("td").nth(indice_cte).inner_text().strip()
+            for linha in tabela.locator("tbody tr").all()
+            if linha.locator("td").count() > indice_cte
+            and linha.locator("td").nth(indice_cte).inner_text().strip()
+        ))
+        if len(ctes_encontrados) != 1:
+            situacao = "nenhum CTE" if not ctes_encontrados else "mais de um CTE"
+            raise RuntimeError(
+                f"ShipmentId {shipment_id}: a tabela retornou {situacao}; "
+                "não é seguro selecionar um CTE automaticamente."
+            )
+        cte = ctes_encontrados[0]
+        log(
+            f"ShipmentId {shipment_id}: CTE {cte} localizado na tabela; "
+            "seguirá para a pesquisa unitária por CTE."
+        )
+        return {
+            "CTE": cte,
+            "Tomador": "",
+            "Volumes Sistema": None,
+            "Situação consulta": "CTE localizado por ShipmentId",
+        }
 
     try:
         cte = _capturar_valor_rotulo_fraction(page, "Conhecimento:")
         volumes = int(_capturar_valor_rotulo_fraction(page, "Volumes:"))
     except PlaywrightTimeoutError:
         if _pedido_nao_encontrado_fraction(page):
-            log(f"ShipmentId {shipment_id}: pedido não encontrado no Fraction.")
+            log(f"{tipo_consulta} {shipment_id}: não encontrado no Fraction.")
             return {
                 "CTE": "",
                 "Tomador": "",
@@ -191,14 +240,14 @@ def _consultar_shipment_id_fraction(
 
     if volumes < 1:
         raise ValueError(
-            f"ShipmentId {shipment_id}: o Fraction retornou um total de volumes inválido ({volumes})."
+            f"{tipo_consulta} {shipment_id}: o Fraction retornou um total de volumes inválido ({volumes})."
         )
     try:
         tomador = _capturar_texto_rotulo_fraction(page, "Tomador:")
     except (PlaywrightTimeoutError, RuntimeError):
         tomador = ""
     log(
-        f"ShipmentId {shipment_id}: CTE {cte}, "
+        f"{tipo_consulta} {shipment_id}: CTE {cte}, "
         f"{volumes} volume(s) no Fraction."
     )
     return {
@@ -209,16 +258,22 @@ def _consultar_shipment_id_fraction(
     }
 
 
-def consultar_shipments_no_fraction(
-    shipment_ids: list[str],
+def _consultar_codigos_unitarios_no_fraction(
+    codigos: list[str],
     *,
+    tipo_consulta: str,
+    capturar_cte_da_tabela: bool = False,
     log: Callable[[str], None] = print,
 ) -> dict[str, dict[str, object]]:
-    """Consulta ShipmentIds individualmente com as recuperações do Fraction."""
-    shipment_ids_unicos = list(
-        dict.fromkeys(_normalizar_shipment_id_consulta(item) for item in shipment_ids)
+    """Consulta códigos individualmente com recuperação de sessão."""
+    normalizar = (
+        _normalizar_shipment_id_consulta
+        if tipo_consulta == "ShipmentId"
+        else lambda valor: str(valor).strip()
     )
-    if not shipment_ids_unicos:
+    codigos_unicos = list(dict.fromkeys(normalizar(item) for item in codigos))
+    codigos_unicos = [codigo for codigo in codigos_unicos if codigo]
+    if not codigos_unicos:
         return {}
     if not URL_FRACTION or not FRACTION_USER or not FRACTION_PASSWORD:
         raise ValueError(
@@ -305,23 +360,27 @@ def consultar_shipments_no_fraction(
                         f"{type(erro).__name__}: {erro}"
                     )
                     return {
-                        shipment_id: {
+                        codigo: {
                             "CTE": "",
                             "Volumes Sistema": None,
                             "Situação consulta": "Fraction indisponível",
                         }
-                        for shipment_id in ids
+                        for codigo in ids
                     }
 
-                for indice, shipment_id in enumerate(ids, start=1):
+                for indice, codigo in enumerate(ids, start=1):
                     log_seguro(
-                        f"Sessão {numero_sessao}: ShipmentId {shipment_id} "
+                        f"Sessão {numero_sessao}: {tipo_consulta} {codigo} "
                         f"({indice}/{len(ids)})."
                     )
 
                     def consultar():
                         return _consultar_shipment_id_fraction(
-                            page, shipment_id, log_seguro
+                            page,
+                            codigo,
+                            log_seguro,
+                            tipo_consulta,
+                            capturar_cte_da_tabela,
                         )
 
                     try:
@@ -329,14 +388,14 @@ def consultar_shipments_no_fraction(
                             consultar,
                             recuperar_sessao,
                             log_seguro,
-                            descricao=f"ShipmentId {shipment_id}",
+                            descricao=f"{tipo_consulta} {codigo}",
                             tentativas=MAX_TENTATIVAS_CONSULTA_SHIPMENT,
                         )
                     except CredenciaisFractionInvalidasError:
                         raise
                     except Exception as erro:
                         log_seguro(
-                            f"ShipmentId {shipment_id}: {type(erro).__name__}: "
+                            f"{tipo_consulta} {codigo}: {type(erro).__name__}: "
                             f"{erro}. Reiniciando sessão para nova tentativa."
                         )
                         try:
@@ -346,25 +405,25 @@ def consultar_shipments_no_fraction(
                             raise
                         except Exception as erro_final:
                             log_seguro(
-                                f"ShipmentId {shipment_id}: falha definitiva: "
+                                f"{tipo_consulta} {codigo}: falha definitiva: "
                                 f"{type(erro_final).__name__}: {erro_final}"
                             )
-                            resultados_lote[shipment_id] = {
+                            resultados_lote[codigo] = {
                                 "CTE": "",
                                 "Volumes Sistema": None,
                                 "Situação consulta": "Falha na consulta Fraction",
                             }
                             continue
-                    resultados_lote[shipment_id] = resultado
+                    resultados_lote[codigo] = resultado
             finally:
                 fechar_sessao()
         return resultados_lote
 
-    quantidade_sessoes = min(FRACTION_SESSOES_SIMULTANEAS, len(shipment_ids_unicos))
-    lotes = [shipment_ids_unicos[indice::quantidade_sessoes]
+    quantidade_sessoes = min(FRACTION_SESSOES_SIMULTANEAS, len(codigos_unicos))
+    lotes = [codigos_unicos[indice::quantidade_sessoes]
              for indice in range(quantidade_sessoes)]
     log_seguro(
-        f"Consultando {len(shipment_ids_unicos)} ShipmentId(s) em "
+        f"Consultando {len(codigos_unicos)} {tipo_consulta}(s) em "
         f"{quantidade_sessoes} sessão(ões) Fraction simultânea(s)."
     )
     resultados: dict[str, dict[str, object]] = {}
@@ -376,6 +435,46 @@ def consultar_shipments_no_fraction(
         for futuro in as_completed(futuros):
             resultados.update(futuro.result())
     return resultados
+
+
+def consultar_shipments_no_fraction(
+    shipment_ids: list[str],
+    *,
+    log: Callable[[str], None] = print,
+) -> dict[str, dict[str, object]]:
+    """Consulta ShipmentIds individualmente e captura volumes no Fraction."""
+    return _consultar_codigos_unitarios_no_fraction(
+        shipment_ids,
+        tipo_consulta="ShipmentId",
+        log=log,
+    )
+
+
+def consultar_ctes_unitarios_no_fraction(
+    ctes: list[str],
+    *,
+    log: Callable[[str], None] = print,
+) -> dict[str, dict[str, object]]:
+    """Consulta CTEs individualmente para obter volumes no Fraction."""
+    return _consultar_codigos_unitarios_no_fraction(
+        ctes,
+        tipo_consulta="CTE",
+        log=log,
+    )
+
+
+def consultar_shipments_com_cte_no_fraction(
+    shipment_ids: list[str],
+    *,
+    log: Callable[[str], None] = print,
+) -> dict[str, dict[str, object]]:
+    """Pesquisa ShipmentIds, abre o CTE único da tabela e captura os volumes."""
+    return _consultar_codigos_unitarios_no_fraction(
+        shipment_ids,
+        tipo_consulta="ShipmentId",
+        capturar_cte_da_tabela=True,
+        log=log,
+    )
 
 
 

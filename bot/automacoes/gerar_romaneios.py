@@ -61,6 +61,10 @@ ALIAS_STATUS_RELATORIO = {
 }
 ALIAS_UF_RELATORIO = {"UF", "ESTADO"}
 ALIAS_CIDADE_RELATORIO = {"CIDADE", "MUNICIPIO"}
+ALIAS_UNIDADE_EMISSAO_RELATORIO = {
+    "UNIDADEEMISSAO",
+    "UNIDADEDEEMISSAO",
+}
 NOMES_UF = {
     "ACRE": "AC",
     "ALAGOAS": "AL",
@@ -289,6 +293,7 @@ def preparar_tabela_entrada_para_fila(
     tabela: pd.DataFrame,
     ctes_recebidos: list[str] | set[str],
     *,
+    devolucao: bool = False,
     log: Callable[[str], None] | None = None,
 ) -> pd.DataFrame:
     """Prepara somente os pedidos recebidos para a fila de romaneios Entrada."""
@@ -345,7 +350,9 @@ def preparar_tabela_entrada_para_fila(
                 "Etiquetas do pedido": "\n".join(
                     etiqueta for etiqueta, _ in etiquetas_ctes_recebidos
                 ),
-                "Volumes Sistema": None,
+                "Volumes Sistema": (
+                    linha.get("Volumes Sistema") if devolucao else None
+                ),
                 "Volumes Etiquetas": len(etiquetas_ctes_recebidos),
                 "Etiquetas faltantes": "",
                 "CTEs para dar entrada": "\n".join(ctes_para_romaneio),
@@ -364,6 +371,10 @@ def preparar_tabela_entrada_para_fila(
                 "Status": "ENTRADA",
             }
         )
+        if devolucao:
+            linhas[-1]["Unidade Emissão"] = _normalizar_valor(
+                linha.get("Unidade Emissão", "")
+            )
 
     colunas = [
         "Rua",
@@ -378,6 +389,7 @@ def preparar_tabela_entrada_para_fila(
         "CTEs para romaneio",
         "CTEs por etiqueta",
         "Tomador",
+        *(["Unidade Emissão"] if devolucao else []),
         "UF",
         "Cidade",
         "Destino",
@@ -447,8 +459,10 @@ def _ler_destinos_relatorio_performance(
     dict[str, str],
     dict[str, str],
     dict[str, str],
+    dict[str, str],
+    dict[str, str],
 ]:
-    """Indexa Destino, Status, UF e Cidade por CTE e ShipmentId."""
+    """Indexa dados da Performance por CTE e ShipmentId."""
     partes: list[pd.DataFrame] = []
     with pd.ExcelFile(caminho, engine="openpyxl") as planilha:
         for nome_aba in planilha.sheet_names:
@@ -520,6 +534,10 @@ def _ler_destinos_relatorio_performance(
         list(dados.columns),
         ALIAS_CIDADE_RELATORIO,
     )
+    coluna_unidade_emissao = _localizar_coluna_normalizada(
+        list(dados.columns),
+        ALIAS_UNIDADE_EMISSAO_RELATORIO,
+    )
 
     destinos_por_cte: dict[str, str] = {}
     destinos_por_shipment: dict[str, str] = {}
@@ -529,6 +547,8 @@ def _ler_destinos_relatorio_performance(
     uf_por_shipment: dict[str, str] = {}
     cidade_por_cte: dict[str, str] = {}
     cidade_por_shipment: dict[str, str] = {}
+    unidade_emissao_por_cte: dict[str, str] = {}
+    unidade_emissao_por_shipment: dict[str, str] = {}
     ctes_ambiguos: set[str] = set()
     shipments_ambiguos: set[str] = set()
     ctes_status_ambiguos: set[str] = set()
@@ -537,6 +557,8 @@ def _ler_destinos_relatorio_performance(
     shipments_uf_ambiguos: set[str] = set()
     ctes_cidade_ambiguos: set[str] = set()
     shipments_cidade_ambiguos: set[str] = set()
+    ctes_unidade_ambiguos: set[str] = set()
+    shipments_unidade_ambiguos: set[str] = set()
     for _, linha in dados.iterrows():
         destino = _normalizar_valor(linha[coluna_destino])
         cte = _normalizar_valor(linha[coluna_cte]) if coluna_cte is not None else ""
@@ -553,6 +575,11 @@ def _ler_destinos_relatorio_performance(
         cidade = (
             _normalizar_valor(linha[coluna_cidade])
             if coluna_cidade is not None
+            else ""
+        )
+        unidade_emissao = (
+            _normalizar_valor(linha[coluna_unidade_emissao])
+            if coluna_unidade_emissao is not None
             else ""
         )
         shipment_id = (
@@ -608,6 +635,18 @@ def _ler_destinos_relatorio_performance(
             shipment_id,
             cidade,
         )
+        _registrar_texto_unico(
+            unidade_emissao_por_cte,
+            ctes_unidade_ambiguos,
+            cte,
+            unidade_emissao,
+        )
+        _registrar_texto_unico(
+            unidade_emissao_por_shipment,
+            shipments_unidade_ambiguos,
+            shipment_id,
+            unidade_emissao,
+        )
 
     return (
         destinos_por_cte,
@@ -618,6 +657,8 @@ def _ler_destinos_relatorio_performance(
         uf_por_shipment,
         cidade_por_cte,
         cidade_por_shipment,
+        unidade_emissao_por_cte,
+        unidade_emissao_por_shipment,
     )
 
 
@@ -626,6 +667,7 @@ def _consultar_dados_performance_ctes(
     *,
     log: Callable[[str], None] | None,
     pasta_temporaria: Path | None = None,
+    incluir_unidade_emissao: bool = False,
 ) -> dict[str, dict[str, str]]:
     """Consulta Destino/Status dos CTEs na Performance, em lotes de até 1.000."""
     ctes_unicos = list(dict.fromkeys(
@@ -666,6 +708,8 @@ def _consultar_dados_performance_ctes(
         _uf_por_shipment,
         cidade_por_cte,
         _cidade_por_shipment,
+        unidade_emissao_por_cte,
+        _unidade_emissao_por_shipment,
     ) = _ler_destinos_relatorio_performance(str(caminho_relatorio))
 
     dados = {}
@@ -674,13 +718,18 @@ def _consultar_dados_performance_ctes(
         status = status_por_cte.get(cte, "")
         uf = uf_por_cte.get(cte, "")
         cidade = cidade_por_cte.get(cte, "")
-        if destino or status or uf or cidade:
+        unidade_emissao = unidade_emissao_por_cte.get(cte, "")
+        if destino or status or uf or cidade or (
+            incluir_unidade_emissao and unidade_emissao
+        ):
             dados[cte] = {
                 "Destino": destino,
                 "Status": status,
                 "UF": uf,
                 "Cidade": cidade,
             }
+            if incluir_unidade_emissao:
+                dados[cte]["Unidade Emissão"] = unidade_emissao
     registrar(
         f"Performance retornou Destino para "
         f"{sum(bool(item.get('Destino')) for item in dados.values())}/"
@@ -715,12 +764,14 @@ def consultar_dados_performance_ctes(
     *,
     log: Callable[[str], None] | None = None,
     pasta_temporaria: Path | None = None,
+    incluir_unidade_emissao: bool = False,
 ) -> dict[str, dict[str, str]]:
-    """Consulta Destino, Status, UF e Cidade atuais dos CTEs na Performance."""
+    """Consulta dados atuais dos CTEs na Performance."""
     return _consultar_dados_performance_ctes(
         ctes,
         log=log,
         pasta_temporaria=pasta_temporaria,
+        incluir_unidade_emissao=incluir_unidade_emissao,
     )
 
 

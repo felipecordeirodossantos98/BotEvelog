@@ -88,7 +88,7 @@ COLUNAS_TICKETS_ABERTOS = (
     "Volume",
     "Dt Evento",
     "Dias sem movimentação",
-    "Limite sem movimentação (dias)",
+    "Limite UF (dias)",
     "Ticket ID",
     "Status atual",
     "Dt Evento atual",
@@ -101,7 +101,19 @@ COLUNAS_TICKETS_ABERTOS = (
 )
 
 
-LIMITE_DIAS_SEM_MOVIMENTACAO = 30
+LIMITES_DIAS_POR_UF = {
+    **dict.fromkeys(
+        ("DF", "ES", "GO", "MG", "MS", "PR", "RJ", "RS", "SC", "SP"),
+        2,
+    ),
+    **dict.fromkeys(("MT", "PA"), 3),
+    **dict.fromkeys(("BA", "CE", "PE", "SE", "TO"), 4),
+    **dict.fromkeys(("AL", "MA", "PB", "RN"), 5),
+    "RO": 6,
+    **dict.fromkeys(("AC", "AM", "AP", "PI"), 9),
+    "RR": 13,
+}
+MAX_DIAS_SEM_MOVIMENTACAO_BUSCA = 30
 # Use None quando o status não depender de substatus. Para exigir um ou mais
 # valores da coluna Descrição, informe-os no conjunto desse status.
 REGRAS_ELEGIBILIDADE_STATUS: dict[str, set[str] | None] = {
@@ -663,7 +675,10 @@ def _preparar_fila_elegivel(
         descricao_normalizada = _normalizar_coluna_texto(fila["Descricao"])
     else:
         descricao_normalizada = pd.Series("", index=fila.index, dtype="string")
-    fila["Limite sem movimentação (dias)"] = LIMITE_DIAS_SEM_MOVIMENTACAO
+    uf_normalizada = _normalizar_coluna_texto(fila["UF"]).str.strip()
+    fila["Limite UF (dias)"] = (
+        uf_normalizada.map(LIMITES_DIAS_POR_UF).astype("Int64")
+    )
     fila["Dt Evento normalizada"] = pd.to_datetime(
         fila["Dt Evento"],
         dayfirst=True,
@@ -695,25 +710,38 @@ def _preparar_fila_elegivel(
                 linhas_status
             ].isin(valores_permitidos)
     status_ok = status_reconhecido & substatus_ok
+    custodia_sem_entrada = (
+        fila["Status normalizado"].eq("CUSTODIA")
+        & descricao_normalizada.eq("NAO ENTROU NA UNIDADE")
+    )
     data_ok = fila["Dias sem movimentação"].notna()
+    excedeu_limite_maximo_busca = fila["Dias sem movimentação"].gt(
+        MAX_DIAS_SEM_MOVIMENTACAO_BUSCA
+    ).fillna(False)
+    limite_ok = fila["Limite UF (dias)"].notna()
     prazo_ok = fila["Dias sem movimentação"].gt(
-        LIMITE_DIAS_SEM_MOVIMENTACAO
+        fila["Limite UF (dias)"]
     ).fillna(False)
     chaves_elegiveis_atraso = ctes_elegiveis_atraso or set()
     elegivel_atraso = fila["_chave_cte"].isin(chaves_elegiveis_atraso)
     chaves_forcadas = ctes_forcados or set()
     solicitada_forcada = fila["_chave_cte"].isin(chaves_forcadas)
     fila["Abertura forçada"] = (
-        solicitada_forcada & status_ok & data_ok & ~prazo_ok & ~elegivel_atraso
+        solicitada_forcada
+        & status_ok
+        & limite_ok
+        & data_ok
+        & ~prazo_ok
+        & ~excedeu_limite_maximo_busca
+        & ~elegivel_atraso
     )
     fila["Elegível para atraso"] = elegivel_atraso
     fila["Elegível"] = status_ok & data_ok & (
-        prazo_ok | fila["Abertura forçada"]
-    ) & ~elegivel_atraso
+        (limite_ok & (prazo_ok | fila["Abertura forçada"])) | custodia_sem_entrada
+    ) & ~elegivel_atraso & ~excedeu_limite_maximo_busca
 
-    motivos = pd.Series(
-        "Não elegível: até 30 dias sem movimentação", index=fila.index
-    )
+    motivos = pd.Series("Não elegível: dentro do prazo da UF", index=fila.index)
+    motivos.loc[~limite_ok] = "Não elegível: UF sem limite cadastrado"
     motivos.loc[~data_ok] = "Não elegível: Dt Evento inválida"
     motivos.loc[~status_reconhecido] = "Não elegível: status"
     motivos.loc[status_reconhecido & ~substatus_ok] = (
@@ -722,6 +750,12 @@ def _preparar_fila_elegivel(
     motivos.loc[fila["Elegível"]] = "Elegível para solicitação"
     motivos.loc[fila["Abertura forçada"]] = "Elegível para solicitação (forçada)"
     motivos.loc[elegivel_atraso] = "Não elegível: enquadrado para ticket de atraso"
+    motivos.loc[fila["Elegível"] & custodia_sem_entrada] = (
+        "Elegível para busca: custódia sem entrada, sem prazo de espera"
+    )
+    motivos.loc[excedeu_limite_maximo_busca] = (
+        "Não elegível: mais de 30 dias sem movimentação; direcionar para outro processo"
+    )
     fila["Resultado"] = motivos
     fila["Resultado do preenchimento"] = fila["Elegível"].map(
         {
@@ -739,7 +773,7 @@ def _preparar_fila_elegivel(
     # Prioriza a gravidade pelo número de dias além do limite. Em caso de empate, vem primeiro o pedido sem movimentação há mais
     # tempo e, depois, o evento com horário mais antigo.
     fila["_dias_alem_limite"] = (
-        fila["Dias sem movimentação"] - LIMITE_DIAS_SEM_MOVIMENTACAO
+        fila["Dias sem movimentação"] - fila["Limite UF (dias)"]
     )
     fila = fila.sort_values(
         [
@@ -787,7 +821,7 @@ def _salvar_relatorio_resultados(
             "Volume",
             "Dt Evento",
             "Dias sem movimentação",
-            "Limite sem movimentação (dias)",
+            "Limite UF (dias)",
             "Ticket ID",
         )
         if coluna in tabela
@@ -1121,7 +1155,7 @@ def _salvar_relatorio_sem_unidade(
             "Volume",
             "Dt Evento",
             "Dias sem movimentação",
-            "Limite sem movimentação (dias)",
+            "Limite UF (dias)",
             "Resultado do preenchimento",
         )
         if coluna in tabela
