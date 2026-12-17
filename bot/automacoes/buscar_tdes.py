@@ -144,6 +144,22 @@ def preparar_base(
     return preparada
 
 
+def preparar_base_ctes(ctes: list[str]) -> pd.DataFrame:
+    """Prepara uma lista direta de CTEs, sem o filtro de peso do TDE comum."""
+    preparada = pd.DataFrame({"CTE": [normalizar_cte(cte) for cte in ctes]})
+    preparada = preparada.loc[preparada["CTE"].ne("")].drop_duplicates(
+        subset="CTE",
+        keep="first",
+    )
+    preparada = preparada.reset_index(drop=True)
+    if preparada.empty:
+        raise ValueError("Nenhum CTE foi informado para consulta.")
+    # A coluna continua no relatório padrão da busca de TDEs, mas fica vazia
+    # quando a consulta vem de uma fila sem critério de peso.
+    preparada["Peso"] = ""
+    return preparada
+
+
 def formatar_descricoes(
     descricoes: list[str],
 ) -> str:
@@ -164,6 +180,7 @@ def formatar_descricoes(
 
 def salvar_resultado(
     df: pd.DataFrame,
+    nome_arquivo: str = "tdes",
 ) -> Path:
     PASTA_RESULTADOS.mkdir(
         parents=True,
@@ -171,7 +188,8 @@ def salvar_resultado(
     )
 
     nome = (
-        "tdes_"
+        nome_arquivo
+        + "_"
         + datetime.now().strftime(
             "%Y-%m-%d_%H-%M-%S"
         )
@@ -253,20 +271,26 @@ def salvar_resultado(
 def executar_busca_tdes(
     arquivo,
     log: Callable[[str], None] = print,
+    *,
+    ctes: list[str] | None = None,
+    nome_arquivo: str = "tdes",
 ) -> dict:
     validar_env()
 
-    base = preparar_base(
-        arquivo
+    base = (
+        preparar_base_ctes(ctes)
+        if ctes is not None
+        else preparar_base(arquivo)
     )
 
     total = len(base)
 
-    log(
-        f"{total} pedido(s) com peso >= 30 kg."
-    )
+    if ctes is None:
+        log(f"{total} pedido(s) com peso >= 30 kg.")
+    else:
+        log(f"{total} pedido(s) na fila de termo de irregularidade.")
 
-    cache_descricoes: dict[str, str] = {}
+    cache_consultas: dict[str, dict[str, str]] = {}
     indices_erro: set[int] = set()
     erro_fraction = ""
 
@@ -341,7 +365,7 @@ def executar_busca_tdes(
                     f"[{posicao + 1}/{total}] CTE {cte}"
                 )
 
-                if cte in cache_descricoes:
+                if cte in cache_consultas:
                     log(
                         f"CTE {cte}: resultado reutilizado."
                     )
@@ -352,6 +376,7 @@ def executar_busca_tdes(
                         page,
                         cte,
                         log,
+                        capturar_taxa_extraori=ctes is not None,
                     )
 
                 try:
@@ -363,11 +388,12 @@ def executar_busca_tdes(
                         tentativas=5,
                     )
 
-                    cache_descricoes[cte] = (
-                        formatar_descricoes(
-                            descricoes
-                        )
-                    )
+                    cache_consultas[cte] = {
+                        "descricoes": formatar_descricoes(
+                            descricoes["descricoes"]
+                        ),
+                        "taxa_extraori": str(descricoes["taxa_extraori"]),
+                    }
 
                 except PlaywrightTimeoutError as erro:
                     # Se refresh + retentativas não resolverem, reinicia
@@ -383,11 +409,12 @@ def executar_busca_tdes(
 
                         descricoes = consultar()
 
-                        cache_descricoes[cte] = (
-                            formatar_descricoes(
-                                descricoes
-                            )
-                        )
+                        cache_consultas[cte] = {
+                            "descricoes": formatar_descricoes(
+                                descricoes["descricoes"]
+                            ),
+                            "taxa_extraori": str(descricoes["taxa_extraori"]),
+                        }
 
                         log(
                             f"CTE {cte}: consulta recuperada após "
@@ -463,10 +490,11 @@ def executar_busca_tdes(
 
     resultado = base.copy()
 
-    resultado["Descrição TDE"] = (
-        resultado["CTE"]
-        .map(cache_descricoes)
-        .fillna("")
+    resultado["Descrição TDE"] = resultado["CTE"].map(
+        lambda cte: cache_consultas.get(cte, {}).get("descricoes", "")
+    )
+    resultado["Taxa Extraori (R$)"] = resultado["CTE"].map(
+        lambda cte: cache_consultas.get(cte, {}).get("taxa_extraori", "")
     )
 
     resultado = resultado[
@@ -474,11 +502,13 @@ def executar_busca_tdes(
             "CTE",
             "Peso",
             "Descrição TDE",
+            "Taxa Extraori (R$)",
         ]
     ]
 
     caminho = salvar_resultado(
-        resultado
+        resultado,
+        nome_arquivo=nome_arquivo,
     )
 
     arquivo_erros = None
@@ -503,7 +533,7 @@ def executar_busca_tdes(
         arquivo_erros = salvar_planilha_reimportacao(
             erros,
             PASTA_RESULTADOS,
-            "tdes_erros_reimportar",
+            f"{nome_arquivo}_erros_reimportar",
             colunas_texto=(
                 "CTE",
             ),
@@ -528,3 +558,17 @@ def executar_busca_tdes(
         "erro_fraction": erro_fraction,
     }
 
+
+def executar_busca_tdes_por_ctes(
+    ctes: list[str],
+    log: Callable[[str], None] = print,
+    *,
+    nome_arquivo: str = "termo_irregularidade",
+) -> dict:
+    """Consulta os TDEs dos CTEs recebidos sem aplicar filtro de peso."""
+    return executar_busca_tdes(
+        None,
+        log=log,
+        ctes=ctes,
+        nome_arquivo=nome_arquivo,
+    )

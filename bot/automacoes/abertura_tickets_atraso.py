@@ -15,18 +15,20 @@ from playwright.async_api import TimeoutError as PlaywrightAsyncTimeoutError
 from playwright.async_api import async_playwright
 
 from automacoes.abertura_tickets_busca import (
+    COLUNAS_TICKETS_ABERTOS,
+    _login_fraction_async,
+)
+from servicos.portal_franqueado import (
     EVENTO_LIMITE_SOLICITACOES,
     LimiteSolicitacoesAnonimasError,
-    _abrir_proxima_solicitacao_async,
-    _abrir_sessao_portal_async,
-    _clicar_fora_do_campo_async,
-    COLUNAS_TICKETS_ABERTOS,
     OPCOES_REGIAO_POR_UF,
-    _destino_para_pesquisa_portal,
-    _login_fraction_async,
-    _normalizar,
-    _verificar_limite_solicitacoes_async,
-    _verificar_solicitacao_aberta_async,
+    abrir_proxima_solicitacao_async,
+    abrir_sessao_portal_async,
+    confirmar_campo_portal_async,
+    normalizar_destino_para_pesquisa,
+    normalizar_texto_portal as _normalizar,
+    verificar_limite_solicitacoes_async,
+    verificar_solicitacao_aberta_async,
 )
 from utils.config import (
     ABERTURA_TICKETS_BUSCA_SESSOES_SIMULTANEAS,
@@ -296,7 +298,7 @@ async def _abrir_sessao_atraso_com_retentativas(
     for tentativa in range(1, max_tentativas + 1):
         paginas_antes = set(context.pages)
         try:
-            return await _abrir_sessao_portal_async(
+            return await abrir_sessao_portal_async(
                 playwright,
                 browser,
                 context,
@@ -517,13 +519,13 @@ def _atualizar_base_tickets_decathlon(registro: RegistroAtraso, log) -> None:
 async def _preencher_atraso(page, linha: pd.Series, numero: int, log: Callable[[str], None], registro: RegistroAtraso, cliques_sem_id: RegistroAtraso) -> dict[str, str]:
     cte = str(linha["Código CTE"])
     uf = str(linha["UF"]).strip()
-    destino = _destino_para_pesquisa_portal(str(linha["Destino"]).strip())
-    await _verificar_limite_solicitacoes_async(page)
+    destino = normalizar_destino_para_pesquisa(str(linha["Destino"]).strip())
+    await verificar_limite_solicitacoes_async(page)
     campo_cte = page.get_by_role("textbox", name="Número da Remessa", exact=True)
     await campo_cte.wait_for(state="visible", timeout=60_000)
     await campo_cte.fill(cte, timeout=60_000)
-    await _clicar_fora_do_campo_async(page, "Número da Remessa", log)
-    existente = await _verificar_solicitacao_aberta_async(page, cte, 60_000)
+    await confirmar_campo_portal_async(page, "Número da Remessa", log)
+    existente = await verificar_solicitacao_aberta_async(page, cte, 60_000)
     if existente:
         ticket_id = str(existente.get("Ticket ID") or "")
         if ticket_id:
@@ -542,7 +544,7 @@ async def _preencher_atraso(page, linha: pd.Series, numero: int, log: Callable[[
     if await assunto.count() != 1:
         raise RuntimeError("A opção 'Atraso na entrega' está ambígua no formulário.")
     await assunto.click(timeout=30_000)
-    await _clicar_fora_do_campo_async(page, "Assunto", log)
+    await confirmar_campo_portal_async(page, "Assunto", log)
 
     uf_normalizada = _normalizar(uf).upper()
     rotulo_uf = OPCOES_REGIAO_POR_UF.get(uf_normalizada)
@@ -558,7 +560,7 @@ async def _preencher_atraso(page, linha: pd.Series, numero: int, log: Callable[[
         raise RuntimeError(f"A opção de Região '{rotulo_uf}' está ambígua.")
     await opcao_uf.click(timeout=30_000)
     uf_selecionada = rotulo_uf
-    await _clicar_fora_do_campo_async(page, "Região", log)
+    await confirmar_campo_portal_async(page, "Região", log)
 
     placeholder_franquia = page.get_by_text("-Selecionar uma opção", exact=True)
     await placeholder_franquia.wait_for(state="visible", timeout=30_000)
@@ -595,7 +597,7 @@ async def _preencher_atraso(page, linha: pd.Series, numero: int, log: Callable[[
         )
     franquia_selecionada = correspondencias[0]
     await page.get_by_role("option", name=franquia_selecionada, exact=True).click(timeout=30_000)
-    await _clicar_fora_do_campo_async(page, "Franquia", log)
+    await confirmar_campo_portal_async(page, "Franquia", log)
 
     principal = page.get_by_role("main")
     await principal.wait_for(state="visible", timeout=30_000)
@@ -624,11 +626,11 @@ async def _preencher_atraso(page, linha: pd.Series, numero: int, log: Callable[[
             "vou localizar o editor rich text da solicitação."
         )
     await _preencher_descricao_atraso_async(page, log)
-    await _clicar_fora_do_campo_async(page, "descrição da solicitação", log)
+    await confirmar_campo_portal_async(page, "descrição da solicitação", log)
 
     anexo = ANEXO_CONTRATO_DECATHLON_ATRASO
     await _anexar_contrato_atraso_async(page, anexo, log)
-    existente = await _verificar_solicitacao_aberta_async(page, cte, 1_500)
+    existente = await verificar_solicitacao_aberta_async(page, cte, 1_500)
     if existente:
         ticket_id = str(existente.get("Ticket ID") or "")
         if ticket_id:
@@ -746,7 +748,7 @@ async def _executar_portal(fila: pd.DataFrame, log: Callable[[str], None], progr
                             # falha antes do envio, o assunto/região/franquia
                             # continuam selecionados e não há mais placeholder
                             # para o próximo CTE.
-                            await _abrir_proxima_solicitacao_async(page, False, log)
+                            await abrir_proxima_solicitacao_async(page, False, log)
                         except Exception as erro:
                             log(
                                 f"Guia {indice_guia + 1}: não abriu formulário seguinte: "

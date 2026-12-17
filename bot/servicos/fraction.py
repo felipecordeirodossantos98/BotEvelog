@@ -876,7 +876,7 @@ def capturar_descricoes_tde_fraction(
         "columnheader",
         name="Descrição",
         exact=True,
-    )
+    ).last
 
     cabecalho_descricao.wait_for(
         state="visible",
@@ -919,13 +919,59 @@ def capturar_descricoes_tde_fraction(
     return descricoes
 
 
+def capturar_taxa_extraori_fraction(
+    page: Page,
+    log: Callable[[str], None],
+) -> str:
+    """Captura o valor da linha TAXA EXTRAORI em Componentes do Frete."""
+    try:
+        descricao = page.get_by_role(
+            "gridcell",
+            name="TAXA EXTRAORI",
+            exact=True,
+        ).last
+
+        # Só expande o painel quando a linha ainda não está visível. O Fraction
+        # recria IDs dinâmicos; tentamos o painel identificado pelo texto e o
+        # toggler atual antes de recorrer ao ID usado anteriormente.
+        try:
+            descricao.wait_for(state="visible", timeout=1_500)
+        except PlaywrightTimeoutError:
+            page.get_by_text(
+                "Componentes do Frete Descriçã",
+                exact=False,
+            ).first.wait_for(state="visible", timeout=10_000)
+
+            alternador = page.locator('[id="j_idt304:j_idt523_toggler"]')
+            if not alternador.count():
+                alternador = page.locator('[id="j_idt304:j_idt521_toggler"]')
+            alternador.click(timeout=10_000)
+            descricao.wait_for(state="visible", timeout=15_000)
+
+        linha = descricao.locator("xpath=ancestor::tr[1]")
+        celulas = linha.get_by_role("gridcell")
+        if celulas.count() < 2:
+            raise RuntimeError("A linha TAXA EXTRAORI não contém a célula de valor.")
+
+        valor = " ".join(celulas.nth(1).inner_text().split())
+        if not valor:
+            raise RuntimeError("A célula de valor da TAXA EXTRAORI está vazia.")
+        log(f"Taxa Extraori capturada: R$ {valor}.")
+        return valor
+    except (PlaywrightTimeoutError, PlaywrightError, RuntimeError) as erro:
+        log(f"Taxa Extraori não encontrada no resultado: {erro}")
+        return ""
+
+
 def pesquisar_e_capturar_tdes_fraction(
     page: Page,
     codigo: str,
     log: Callable[[str], None],
-) -> list[str]:
+    *,
+    capturar_taxa_extraori: bool = False,
+) -> dict[str, object]:
     """
-    Pesquisa um CTE e devolve somente as descrições da seção Observação.
+    Pesquisa um CTE e devolve as observações e, quando solicitada, a TAXA EXTRAORI.
     """
     pesquisar_cte_fraction(
         page,
@@ -933,10 +979,19 @@ def pesquisar_e_capturar_tdes_fraction(
         log,
     )
 
-    return capturar_descricoes_tde_fraction(
+    descricoes = capturar_descricoes_tde_fraction(
         page,
         log,
     )
+    taxa_extraori = (
+        capturar_taxa_extraori_fraction(page, log)
+        if capturar_taxa_extraori
+        else ""
+    )
+    return {
+        "descricoes": descricoes,
+        "taxa_extraori": taxa_extraori,
+    }
 
 def recuperar_pagina_fraction(
     page: Page,

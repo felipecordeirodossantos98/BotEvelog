@@ -17,6 +17,9 @@ from elementos_visuais.visual_consultar_tomador import (
 from elementos_visuais.visual_buscar_tdes import (
     renderizar_buscar_tdes,
 )
+from elementos_visuais.visual_termo_irregularidade import (
+    renderizar_termo_irregularidade,
+)
 from elementos_visuais.visual_dar_entrada_pedidos import (
     renderizar_dar_entrada_pedidos,
 )
@@ -37,22 +40,21 @@ from elementos_visuais.visual_mega_cartela_lsm import (
 )
 from elementos_visuais.visual_execucao_automatica import (
     iniciar_agendador_decathlon,
+    renderizar_inclusao_ctes_decathlon,
     renderizar_execucao_automatica,
 )
 from elementos_visuais.visual_gerar_romaneios import (
     renderizar_gerar_romaneios,
 )
 
-from utils.arquivos import identificar_fluxo_automacao_sac, ler_cabecalho_excel
+from utils.arquivos import identificar_fluxo_automacao_sac
 from utils.interface import (
     LARGURA_UPLOAD,
     error,
     warning,
 )
 
-import streamlit.components.v1 as components
-
-components.html(
+st.iframe(
     """
     <script>
         window.parent.addEventListener("beforeunload", function (event) {
@@ -61,7 +63,8 @@ components.html(
         });
     </script>
     """,
-    height=0,
+    width=1,
+    height=1,
 )
 
 
@@ -82,7 +85,6 @@ iniciar_agendador_decathlon()
 RENDERIZADORES = {
     "gerar_ordens_de_coleta": renderizar_gerar_ordens_de_coleta,
     "gerar_tickets_zendesk": renderizar_gerar_tickets_zendesk,
-    "abertura_tickets_busca": renderizar_abertura_tickets_busca,
     "baixar_danfes": renderizar_baixar_danfes,
     "buscar_tdes": renderizar_buscar_tdes,
     "baixar_relatorios_performance": renderizar_baixar_relatorios_performance,
@@ -96,7 +98,7 @@ def renderizar_automacao_sac(arquivos) -> None:
         return
 
     # O mesmo import aceita:
-    # - planilha XLSX/XLS -> fluxo SAC existente;
+    # - planilha XLSX/XLS -> automações gerais do SAC;
     # - um ou mais PDFs -> fluxo de Ordens de Coleta — Equipamentos.
     extensoes = {
         Path(getattr(arquivo, "name", "")).suffix.lower()
@@ -124,75 +126,6 @@ def renderizar_automacao_sac(arquivos) -> None:
     arquivo = arquivos[0]
 
     try:
-        colunas_linha_2 = ler_cabecalho_excel(
-            arquivo,
-            linha_cabecalho=1,
-        )
-    except Exception as erro_identificacao:
-        error(
-            "Não foi possível ler o cabeçalho da planilha: "
-            f"{erro_identificacao}"
-        )
-        return
-
-    if colunas_linha_2 and colunas_linha_2[0] == "CODIGO":
-        fluxos_compativeis = {
-            "Gerar tickets Zendesk": "gerar_tickets_zendesk",
-            "Abertura de tickets de Busca": "abertura_tickets_busca",
-        }
-        colunas = set(colunas_linha_2)
-        assinaturas_fluxo = {
-            "gerar_tickets_zendesk": {"CODIGO", "PEDIDO", "STATUS", "DESCRICAO"},
-            "abertura_tickets_busca": {
-                "CODIGO", "UF", "DESTINO", "VOLUME", "STATUS", "DT EVENTO"
-            },
-        }
-        fluxos_identificados = {
-            fluxo
-            for fluxo, obrigatorias in assinaturas_fluxo.items()
-            if obrigatorias.issubset(colunas)
-        }
-        selecao = st.radio(
-            "Selecione o fluxo desta planilha",
-            options=list(fluxos_compativeis),
-            horizontal=True,
-            key="fluxo_sac_codigo_linha_2",
-        )
-
-        fluxo_selecionado = fluxos_compativeis[selecao]
-        if fluxos_identificados and fluxo_selecionado not in fluxos_identificados:
-            nomes_identificados = [
-                nome
-                for nome, fluxo in fluxos_compativeis.items()
-                if fluxo in fluxos_identificados
-            ]
-            warning(
-                "As colunas desta planilha correspondem a: "
-                + " / ".join(nomes_identificados)
-                + ". Altere o fluxo selecionado antes de continuar."
-            )
-            return
-
-        if not fluxos_identificados:
-            warning(
-                "Não consegui confirmar o tipo da planilha pelas colunas. "
-                "Confira se ela contém os campos obrigatórios do fluxo escolhido."
-            )
-            return
-
-        st.info(f"Verificação da planilha: estrutura compatível com **{selecao}**.")
-        identidade_arquivo = f"{arquivo.name}_{arquivo.size}_{fluxo_selecionado}"
-        confirmado = st.checkbox(
-            f"Confirmo que esta planilha deve seguir pelo fluxo **{selecao}**.",
-            key=f"confirmar_fluxo_sac_{identidade_arquivo}",
-        )
-        if not confirmado:
-            return
-
-        RENDERIZADORES[fluxos_compativeis[selecao]](arquivo)
-        return
-
-    try:
         fluxo = identificar_fluxo_automacao_sac(arquivo)
     except Exception as erro_identificacao:
         error(
@@ -214,11 +147,11 @@ def renderizar_automacao_sac(arquivos) -> None:
 
 
 def renderizar_menu_automacoes_sac() -> None:
-    tab_importar, tab_mega_cartela, tab_execucao_automatica = st.tabs(
+    tab_importar, tab_mega_cartela, tab_abertura_tickets = st.tabs(
         [
             "Importar planilha",
             "Mega Cartela LSM",
-            "Execução automática",
+            "Abertura de tickets",
         ]
     )
 
@@ -236,8 +169,39 @@ def renderizar_menu_automacoes_sac() -> None:
     with tab_mega_cartela:
         renderizar_mega_cartela_lsm()
 
-    with tab_execucao_automatica:
-        renderizar_execucao_automatica()
+    with tab_abertura_tickets:
+        st.subheader("Abertura de tickets")
+        (
+            tab_importar_tickets,
+            tab_incluir_ctes,
+            tab_termo_irregularidade,
+            tab_execucao_automatica,
+        ) = st.tabs(
+            [
+                "Importar planilha",
+                "Abertura avulsa",
+                "Templates de Termo de Irregularidade",
+                "Execução automática",
+            ]
+        )
+        with tab_importar_tickets:
+            planilha_tickets = st.file_uploader(
+                "Importe a planilha de tickets",
+                type=["xlsx", "xls"],
+                key="arquivo_importacao_tickets_sac",
+                width=LARGURA_UPLOAD,
+            )
+            if planilha_tickets:
+                renderizar_abertura_tickets_busca(planilha_tickets)
+
+        with tab_incluir_ctes:
+            renderizar_inclusao_ctes_decathlon()
+
+        with tab_execucao_automatica:
+            renderizar_execucao_automatica()
+
+        with tab_termo_irregularidade:
+            renderizar_termo_irregularidade()
 
 
 def renderizar_menu_automacoes_operacao() -> None:
@@ -249,6 +213,7 @@ def renderizar_menu_automacoes_operacao() -> None:
     )
 
     with tab_dar_entrada:
+        st.subheader("Dar entrada em pedidos")
         renderizar_dar_entrada_pedidos()
 
     with tab_emissao:

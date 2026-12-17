@@ -360,52 +360,75 @@ async def _processar_lotes_em_uma_janela(
             for pagina in paginas[1:]:
                 await _login_fraction_async(pagina, log)
 
-            async def worker(indice, codigos, numero_lote):
-                pagina = paginas[indice]
-                ultimo_erro = None
-                for ciclo in range(1, MAX_CICLOS_SESSAO_POR_LOTE + 1):
-                    try:
-                        caminho = await _processar_lote_async(
-                            pagina, codigos, numero_lote, pasta_bases
-                        )
-                        resultados[numero_lote] = caminho
-                        log(f"Lote {numero_lote} salvo em: {caminho}")
-                        return
-                    except Exception as erro:
-                        ultimo_erro = erro
-                        log(
-                            f"Lote {numero_lote}: ciclo {ciclo}/"
-                            f"{MAX_CICLOS_SESSAO_POR_LOTE} falhou: "
-                            f"{type(erro).__name__}: {erro}"
-                        )
-                        if ciclo < MAX_CICLOS_SESSAO_POR_LOTE:
-                            await pagina.goto(
-                                URL_FRACTION,
-                                wait_until="domcontentloaded",
-                                timeout=120_000,
+            async def worker(indice_pagina):
+                pagina = paginas[indice_pagina]
+                # Cada guia processa seus lotes em sequência. O número de
+                # lotes pode ser maior que o de guias, então não use o índice
+                # global do lote como índice direto de `paginas`.
+                for indice_lote in range(
+                    indice_pagina, len(lotes), len(paginas)
+                ):
+                    codigos = lotes[indice_lote]
+                    numero_lote = numeros_lotes[indice_lote]
+                    ultimo_erro = None
+                    for ciclo in range(1, MAX_CICLOS_SESSAO_POR_LOTE + 1):
+                        try:
+                            caminho = await _processar_lote_async(
+                                pagina, codigos, numero_lote, pasta_bases
                             )
-                            try:
-                                await pagina.get_by_role(
-                                    "link", name="Consultas"
-                                ).wait_for(state="visible", timeout=5_000)
-                            except Exception:
-                                await _login_fraction_async(pagina, log)
-                falhas[numero_lote] = RuntimeError(
-                    f"Lote {numero_lote}: falha após as tentativas de recuperação. "
-                    f"Último erro: {ultimo_erro}"
-                )
+                            resultados[numero_lote] = caminho
+                            log(f"Lote {numero_lote} salvo em: {caminho}")
+                            break
+                        except Exception as erro:
+                            ultimo_erro = erro
+                            log(
+                                f"Lote {numero_lote}: ciclo {ciclo}/"
+                                f"{MAX_CICLOS_SESSAO_POR_LOTE} falhou: "
+                                f"{type(erro).__name__}: {erro}"
+                            )
+                            if ciclo < MAX_CICLOS_SESSAO_POR_LOTE:
+                                try:
+                                    if pagina.is_closed():
+                                        pagina = await context.new_page()
+                                        paginas[indice_pagina] = pagina
+                                    await pagina.goto(
+                                        URL_FRACTION,
+                                        wait_until="domcontentloaded",
+                                        timeout=120_000,
+                                    )
+                                    try:
+                                        await pagina.get_by_role(
+                                            "link", name="Consultas"
+                                        ).wait_for(
+                                            state="visible", timeout=5_000
+                                        )
+                                    except Exception:
+                                        await _login_fraction_async(pagina, log)
+                                except Exception as erro_recuperacao:
+                                    ultimo_erro = erro_recuperacao
+                                    log(
+                                        f"Lote {numero_lote}: falha ao recuperar "
+                                        f"a guia: {type(erro_recuperacao).__name__}: "
+                                        f"{erro_recuperacao}"
+                                    )
+                    else:
+                        falhas[numero_lote] = RuntimeError(
+                            f"Lote {numero_lote}: falha após as tentativas de "
+                            f"recuperação. Último erro: {ultimo_erro}"
+                        )
 
             await asyncio.gather(
-                *(
-                    worker(indice, lote, numero_lote)
-                    for indice, (lote, numero_lote) in enumerate(
-                        zip(lotes, numeros_lotes)
-                    )
-                )
+                *(worker(indice) for indice in range(len(paginas)))
             )
         finally:
-            await context.close()
-            await browser.close()
+            for nome, recurso in (("contexto", context), ("Chromium", browser)):
+                try:
+                    await recurso.close()
+                except Exception as erro:
+                    log(
+                        f"Aviso ao fechar {nome} da extração concorrente: "
+                        f"{type(erro).__name__}: {erro}"
+                    )
     return resultados, falhas
 
 

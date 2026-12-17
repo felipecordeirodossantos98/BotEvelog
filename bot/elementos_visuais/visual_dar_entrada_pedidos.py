@@ -299,7 +299,6 @@ def _renderizar_fluxo_entrada_pedidos(
     usar_base_drive_entrada: bool,
     shipments_finalizados: set[str],
 ) -> None:
-    st.subheader("Dar entrada em pedidos")
     modo_entrada = "devolucoes" if usar_base_drive_entrada else "padrao"
     arquivo_fila_entrada = (
         ARQUIVO_FILA_ROMANEIOS_DEVOLUCAO

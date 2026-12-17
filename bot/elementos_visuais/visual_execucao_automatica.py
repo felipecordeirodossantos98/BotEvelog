@@ -497,11 +497,6 @@ def renderizar_execucao_automatica() -> None:
             "O ciclo não pode iniciar sem JADLOG_PULSE_USER e "
             "JADLOG_PULSE_PASSWORD configurados."
         )
-    texto_ctes_forcados = st.session_state.get(
-        "execucao_automatica_ctes_forcados",
-        "",
-    )
-    ctes_forcados = list(dict.fromkeys(re.findall(r"\d+", texto_ctes_forcados)))
     col_ciclo, col_agendamento, _ = st.columns([1, 1, 4])
     with col_ciclo:
         if st.button(
@@ -541,33 +536,6 @@ def renderizar_execucao_automatica() -> None:
             key="iniciar_execucao_automatica_decathlon",
         ):
             _definir_agendamento_ativo(True)
-            st.rerun()
-
-    coluna_ctes, _ = st.columns([1, 4])
-    with coluna_ctes:
-        st.text_area(
-            "CTEs para incluir na próxima abertura",
-            height=80,
-            placeholder="18143103000000\n18143103000001",
-            key="execucao_automatica_ctes_forcados",
-        )
-        if st.button(
-            "Enviar CTEs e iniciar ciclo",
-            type="secondary",
-            width="stretch",
-            disabled=(
-                ciclo_rodando
-                or not ctes_forcados
-                or not JADLOG_PULSE_USER
-                or not JADLOG_PULSE_PASSWORD
-            ),
-            key="enviar_ctes_forcados_ciclo_decathlon",
-            help="Executa o ciclo completo e inclui esses CTEs na fila de abertura.",
-        ):
-            _iniciar_execucao_ciclo_decathlon(
-                "iniciado manualmente com abertura forçada",
-                ctes_forcados=ctes_forcados,
-            )
             st.rerun()
 
     _renderizar_ciclo_decathlon()
@@ -719,26 +687,109 @@ def renderizar_execucao_automatica() -> None:
                     font-weight: 400;
                     line-height: 1.25rem;
                 }
+                .st-key-tickets_atraso_card [data-testid="stDownloadButton"] button {
+                    background: transparent;
+                    border: 0;
+                    padding: 0;
+                    min-height: 0;
+                    justify-content: flex-start;
+                    color: var(--text-color);
+                    font-family: inherit;
+                    font-size: 2.5rem;
+                    font-weight: 400;
+                    line-height: 1.25;
+                }
+                .st-key-tickets_atraso_card [data-testid="stDownloadButton"] button p {
+                    margin: 0;
+                    color: inherit;
+                    font-size: 2.5rem !important;
+                    font-weight: 400;
+                    line-height: 1.25;
+                }
+                .st-key-tickets_atraso_card [data-testid="stDownloadButton"] button:hover {
+                    background: transparent;
+                    text-decoration: underline;
+                }
                 </style>
                 """,
                 unsafe_allow_html=True,
             )
             st.markdown("#### Tickets de atraso")
             contagens_atraso = (
-                ("Tickets registrados", ARQUIVO_REGISTRO_TICKETS_ATRASO),
-                ("Tickets encontrados na pesquisa", ARQUIVO_REGISTRO_PESQUISAS_TICKETS_ATRASO),
-                ("Observações no Fraction", ARQUIVO_REGISTRO_OBSERVACOES_TICKETS_ATRASO),
-                ("CTEs sem unidade", ARQUIVO_REGISTRO_CTES_SEM_UNIDADE_ATRASO),
-                ("Criações sem ID capturado", ARQUIVO_REGISTRO_CRIACOES_SEM_ID_TICKETS_ATRASO),
+                (
+                    "Tickets registrados",
+                    ARQUIVO_REGISTRO_TICKETS_ATRASO,
+                    PLANILHA_TICKETS_ABERTOS_DECATHLON,
+                    False,
+                ),
+                (
+                    "Tickets encontrados na pesquisa",
+                    ARQUIVO_REGISTRO_PESQUISAS_TICKETS_ATRASO,
+                    PLANILHA_TICKETS_ABERTOS_DECATHLON,
+                    False,
+                ),
+                (
+                    "Observações no Fraction",
+                    ARQUIVO_REGISTRO_OBSERVACOES_TICKETS_ATRASO,
+                    PLANILHA_TICKETS_ABERTOS_DECATHLON,
+                    False,
+                ),
+                (
+                    "CTEs sem unidade",
+                    ARQUIVO_REGISTRO_CTES_SEM_UNIDADE_ATRASO,
+                    PLANILHA_TICKETS_ABERTOS_GERAL,
+                    True,
+                ),
+                (
+                    "Criações sem ID capturado",
+                    ARQUIVO_REGISTRO_CRIACOES_SEM_ID_TICKETS_ATRASO,
+                    PLANILHA_TICKETS_ABERTOS_DECATHLON,
+                    False,
+                ),
             )
             colunas_atraso = st.columns(len(contagens_atraso))
-            for coluna, (rotulo, caminho_estado) in zip(colunas_atraso, contagens_atraso):
-                with coluna:
+            for indice, (rotulo, caminho_estado, caminho_base, base_geral) in enumerate(contagens_atraso):
+                with colunas_atraso[indice]:
                     st.markdown(
                         f'<div class="ticket-metric-label">{escape(rotulo)}</div>',
                         unsafe_allow_html=True,
                     )
-                    st.metric(label="", value=f"{_contar_registros(caminho_estado):,}")
+                    nome = (
+                        rotulo.casefold()
+                        .replace(" ", "_")
+                        .replace("ã", "a")
+                        .replace("ç", "c")
+                    )
+                    mtime_estado = (
+                        caminho_estado.stat().st_mtime_ns
+                        if caminho_estado.is_file()
+                        else 0
+                    )
+                    mtime_base = (
+                        caminho_base.stat().st_mtime_ns
+                        if caminho_base.is_file()
+                        else 0
+                    )
+                    caminho_download = str(caminho_base) if caminho_base.is_file() else ""
+                    st.download_button(
+                        label=f"{_contar_registros(caminho_estado):,}",
+                        data=_exportar_registro_tickets(
+                            caminho_download,
+                            mtime_base,
+                            str(caminho_estado),
+                            mtime_estado,
+                            base_geral,
+                        ),
+                        file_name=f"{nome}_atraso.xlsx",
+                        mime=(
+                            "application/vnd.openxmlformats-officedocument."
+                            "spreadsheetml.sheet"
+                        ),
+                        key=f"baixar_estado_tickets_atraso_{indice}",
+                        type="tertiary",
+                        width="content",
+                        help=f"Baixar registros: {rotulo} (atraso)",
+                    )
 
     estado_agendamento = "ativo" if estado_agendador["ativo"] else "parado"
     agora = datetime.now(_FUSO_HORARIO)
@@ -766,3 +817,45 @@ def renderizar_execucao_automatica() -> None:
             "O agendamento está configurado, mas só iniciará quando "
             "JADLOG_PULSE_USER e JADLOG_PULSE_PASSWORD estiverem preenchidos."
         )
+
+
+def renderizar_inclusao_ctes_decathlon() -> None:
+    st.subheader("Abertura avulsa de tickets")
+    estado_agendador = iniciar_agendador_decathlon()
+
+    with _LOCK_AGENDADOR:
+        estado_ciclo = estado_agendador.get("estado_ciclo")
+    thread_ciclo = estado_ciclo.get("thread") if estado_ciclo else None
+    ciclo_rodando = thread_ciclo is not None and thread_ciclo.is_alive()
+
+    if not JADLOG_PULSE_USER or not JADLOG_PULSE_PASSWORD:
+        st.warning(
+            "O ciclo não pode iniciar sem JADLOG_PULSE_USER e "
+            "JADLOG_PULSE_PASSWORD configurados."
+        )
+
+    texto_ctes_forcados = st.text_area(
+        "CTEs para incluir na próxima abertura",
+        height=100,
+        placeholder="18143103000000\n18143103000001",
+        key="execucao_automatica_ctes_forcados",
+    )
+    ctes_forcados = list(dict.fromkeys(re.findall(r"\d+", texto_ctes_forcados)))
+
+    if st.button(
+        "Enviar CTEs e iniciar ciclo",
+        type="secondary",
+        disabled=(
+            ciclo_rodando
+            or not ctes_forcados
+            or not JADLOG_PULSE_USER
+            or not JADLOG_PULSE_PASSWORD
+        ),
+        key="enviar_ctes_forcados_ciclo_decathlon",
+        help="Executa o ciclo completo e inclui esses CTEs na fila de abertura.",
+    ):
+        _iniciar_execucao_ciclo_decathlon(
+            "iniciado manualmente com abertura forçada",
+            ctes_forcados=ctes_forcados,
+        )
+        st.rerun()
