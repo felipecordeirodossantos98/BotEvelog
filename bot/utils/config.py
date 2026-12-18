@@ -132,11 +132,17 @@ RESULTADOS_ORDENS = RESULTADOS_ORDENS_MALOTES
 RESULTADOS_TICKETS_ZENDESK = PASTA_RESULTADOS / "tickets_zendesk"
 RESULTADOS_TICKETS_BUSCA = PASTA_RESULTADOS / "abertura_tickets_busca"
 RESULTADOS_TICKETS_ATRASO = PASTA_RESULTADOS / "abertura_tickets_atraso"
+RESULTADOS_TICKETS_TEMPLATE = PASTA_RESULTADOS / "tickets_de_template"
 RESULTADOS_JADLOG_PULSE = PASTA_RESULTADOS / "jadlog_pulse"
 LOGS_TICKETS_BUSCA = PASTA_LOGS / "abertura_tickets_busca"
 ESTADO_TICKETS_BUSCA = PASTA_ESTADO / "abertura_tickets_busca"
 LOGS_TICKETS_ATRASO = PASTA_LOGS / "abertura_tickets_atraso"
 ESTADO_TICKETS_ATRASO = PASTA_ESTADO / "abertura_tickets_atraso"
+LOGS_TICKETS_TEMPLATE = PASTA_LOGS / "tickets_de_template"
+ESTADO_TICKETS_TEMPLATE = PASTA_ESTADO / "tickets_de_template"
+ARQUIVO_TAXAS_TICKETS_TEMPLATE = (
+    ESTADO_TICKETS_TEMPLATE / "taxas_informadas.json"
+)
 ANEXO_CONTRATO_DECATHLON_ATRASO = (
     PASTA_BOT / "dados" / "abertura_tickets_atraso" / "contrato_decathlon_atraso.jpg.jpeg"
 )

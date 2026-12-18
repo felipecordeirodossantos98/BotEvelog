@@ -122,6 +122,116 @@ def aguardar_elemento_unico(locator, descricao: str, timeout: int = 60_000):
         )
     return locator
 
+
+def localizar_campo_pesquisa_solicitacoes(page):
+    """Localiza o campo de busca na página Zendesk, mesmo com markup variante."""
+    candidatos = (
+        page.locator('[data-test-id="requests-search"] input[type="search"]'),
+        page.locator('#2--input'),
+        page.get_by_role("searchbox"),
+        page.locator('input[type="search"]'),
+    )
+    for candidato in candidatos:
+        try:
+            for elemento in candidato.all():
+                if elemento.is_visible():
+                    return elemento
+        except Exception:
+            continue
+    return None
+
+
+def abrir_menu_atendimento_opcao(
+    page,
+    nome_opcao: str,
+    log,
+    contexto: str = "Portal",
+):
+    """Expande Atendimento e posiciona o mouse na opção indicada."""
+    atendimento = page.get_by_role("link", name="Atendimento", exact=True).first
+    opcao = page.get_by_role("link", name=nome_opcao, exact=True).first
+    atendimento.wait_for(state="visible", timeout=15_000)
+
+    ultimo_erro = None
+    for tentativa in range(1, 4):
+        try:
+            atendimento.hover(timeout=10_000)
+            opcao.wait_for(state="visible", timeout=5_000)
+            opcao.hover(timeout=10_000)
+            return opcao
+        except PlaywrightTimeoutError as erro:
+            ultimo_erro = erro
+            if tentativa < 3:
+                log(
+                    f"[{contexto}] A opção {nome_opcao} não apareceu após "
+                    "passar "
+                    f"sobre Atendimento; tentando abrir o menu (tentativa "
+                    f"{tentativa + 1}/3)."
+                )
+                try:
+                    atendimento.click(timeout=5_000)
+                except Exception:
+                    pass
+
+    raise RuntimeError(
+        f"O menu Atendimento não exibiu a opção {nome_opcao} após três "
+        "tentativas. O Portal pode ter carregado sem a navegação completa."
+    ) from ultimo_erro
+
+
+async def abrir_menu_atendimento_opcao_async(
+    page,
+    nome_opcao: str,
+    log,
+    contexto: str = "Portal",
+):
+    """Versão assíncrona de abrir_menu_atendimento_opcao."""
+    atendimento = page.get_by_role("link", name="Atendimento", exact=True).first
+    opcao = page.get_by_role("link", name=nome_opcao, exact=True).first
+    await atendimento.wait_for(state="visible", timeout=15_000)
+
+    ultimo_erro = None
+    for tentativa in range(1, 4):
+        try:
+            await atendimento.hover(timeout=10_000)
+            await opcao.wait_for(state="visible", timeout=5_000)
+            await opcao.hover(timeout=10_000)
+            return opcao
+        except PlaywrightAsyncTimeoutError as erro:
+            ultimo_erro = erro
+            if tentativa < 3:
+                log(
+                    f"[{contexto}] A opção {nome_opcao} não apareceu após "
+                    "passar "
+                    f"sobre Atendimento; tentando abrir o menu (tentativa "
+                    f"{tentativa + 1}/3)."
+                )
+                try:
+                    await atendimento.click(timeout=5_000)
+                except Exception:
+                    pass
+
+    raise RuntimeError(
+        f"O menu Atendimento não exibiu a opção {nome_opcao} após três "
+        "tentativas. O Portal pode ter carregado sem a navegação completa."
+    ) from ultimo_erro
+
+
+def abrir_menu_atendimento_matriz(page, log, contexto: str = "Portal"):
+    """Compatibilidade para os fluxos que usam o submenu Matriz."""
+    return abrir_menu_atendimento_opcao(
+        page, "Matriz", log, contexto=contexto
+    )
+
+
+async def abrir_menu_atendimento_matriz_async(
+    page, log, contexto: str = "Portal"
+):
+    """Compatibilidade assíncrona para os fluxos que usam Matriz."""
+    return await abrir_menu_atendimento_opcao_async(
+        page, "Matriz", log, contexto=contexto
+    )
+
 def confirmar_campo_portal(page, descricao: str, log: Callable[[str], None]) -> None:
     """Tira o foco do campo para o Portal processar o valor preenchido."""
     verificar_limite_solicitacoes(page)
@@ -544,13 +654,11 @@ def abrir_sessao_portal(
             page.get_by_role("button", name="ENTRAR", exact=True).click(timeout=60_000)
             log(f"[Portal sessão {numero_sessao}] Login concluído.")
 
+        page.locator("#img-alerta").wait_for(state="visible", timeout=60_000)
         page.locator("#img-alerta").click(timeout=60_000)
         page.get_by_role("img").nth(3).click(timeout=60_000)
-        page.get_by_role("link", name="Atendimento", exact=True).hover(
-            timeout=60_000
-        )
-        page.get_by_role("link", name="Matriz", exact=True).hover(
-            timeout=60_000
+        abrir_menu_atendimento_matriz(
+            page, log, f"Portal sessão {numero_sessao}"
         )
         log(f"[Portal sessão {numero_sessao}] Abrindo a tela Solicitação.")
         with page.expect_popup(timeout=60_000) as popup_info:
@@ -676,14 +784,14 @@ async def abrir_sessao_portal_async(
         ).click(timeout=60_000)
         log(f"[Portal guia {numero_sessao}] Login concluído.")
 
+    await pagina_login.locator("#img-alerta").wait_for(
+        state="visible", timeout=60_000
+    )
     await pagina_login.locator("#img-alerta").click(timeout=60_000)
     await pagina_login.get_by_role("img").nth(3).click(timeout=60_000)
-    await pagina_login.get_by_role(
-        "link", name="Atendimento", exact=True
-    ).hover(timeout=60_000)
-    await pagina_login.get_by_role(
-        "link", name="Matriz", exact=True
-    ).hover(timeout=60_000)
+    await abrir_menu_atendimento_matriz_async(
+        pagina_login, log, f"Portal guia {numero_sessao}"
+    )
     log(f"[Portal guia {numero_sessao}] Abrindo Solicitação.")
     async with pagina_login.expect_popup(timeout=60_000) as popup_info:
         await pagina_login.get_by_role(
@@ -926,13 +1034,16 @@ def abrir_sessao_painel_chamados(playwright, numero_sessao: int, log):
                 ).click(timeout=60_000)
                 log(f"[Painel sessão {numero_sessao}] Login no portal concluído.")
 
+            portal.locator("#img-alerta").wait_for(
+                state="visible", timeout=60_000
+            )
             portal.locator("#img-alerta").click(timeout=60_000)
             portal.get_by_role("img").nth(3).click(timeout=60_000)
-            portal.get_by_role("link", name="Atendimento", exact=True).hover(
-                timeout=60_000
-            )
-            portal.get_by_role("link", name="Matriz", exact=True).hover(
-                timeout=60_000
+            abrir_menu_atendimento_opcao(
+                portal,
+                "Saff",
+                log,
+                f"Painel sessão {numero_sessao}",
             )
             link_painel = portal.get_by_role(
                 "link", name="Painel Chamados", exact=True
@@ -958,12 +1069,15 @@ def abrir_sessao_painel_chamados(playwright, numero_sessao: int, log):
                 # pelo conteúdo real em todas as guias, sem presumir qual abriu.
                 for candidata in reversed(context.pages):
                     try:
-                        cabecalho = candidata.get_by_role(
-                            "heading",
-                            name="Minhas solicitações",
-                            exact=True,
+                        campo_busca = localizar_campo_pesquisa_solicitacoes(candidata)
+                        titulo_solicitacoes = candidata.get_by_role(
+                            "heading", name="Solicitações", exact=True
                         )
-                        if cabecalho.count() and cabecalho.is_visible():
+                        if (
+                            campo_busca is not None
+                            and titulo_solicitacoes.count()
+                            and titulo_solicitacoes.is_visible()
+                        ):
                             painel = candidata
                             break
                     except Exception:
@@ -988,12 +1102,15 @@ def abrir_sessao_painel_chamados(playwright, numero_sessao: int, log):
                 prazo_zendesk = time.monotonic() + 45
                 while time.monotonic() < prazo_zendesk:
                     try:
-                        cabecalho = zendesk.get_by_role(
-                            "heading",
-                            name="Minhas solicitações",
-                            exact=True,
+                        campo_busca = localizar_campo_pesquisa_solicitacoes(zendesk)
+                        titulo_solicitacoes = zendesk.get_by_role(
+                            "heading", name="Solicitações", exact=True
                         )
-                        if cabecalho.count() and cabecalho.is_visible():
+                        if (
+                            campo_busca is not None
+                            and titulo_solicitacoes.count()
+                            and titulo_solicitacoes.is_visible()
+                        ):
                             painel = zendesk
                             break
                     except Exception:
@@ -1002,7 +1119,7 @@ def abrir_sessao_painel_chamados(playwright, numero_sessao: int, log):
 
             if painel is None:
                 log(
-                    f"[Painel sessão {numero_sessao}] A tela Minhas solicitações "
+                    f"[Painel sessão {numero_sessao}] O formulário Solicitações "
                     "não apareceu em nenhuma guia (possível redirecionamento para "
                     "login do Zendesk); tentando novamente."
                 )
@@ -1012,11 +1129,11 @@ def abrir_sessao_painel_chamados(playwright, numero_sessao: int, log):
 
             painel.set_default_timeout(60_000)
             painel.set_default_navigation_timeout(180_000)
-            log(f"[Painel sessão {numero_sessao}] Minhas solicitações carregada.")
+            log(f"[Painel sessão {numero_sessao}] Formulário Solicitações carregado.")
             return browser, context, painel
 
         raise RuntimeError(
-            "Não consegui abrir Minhas solicitações após 3 tentativas; "
+            "Não consegui abrir o formulário Solicitações após 3 tentativas; "
             "o Zendesk pode ter solicitado autenticação."
         )
     except Exception:

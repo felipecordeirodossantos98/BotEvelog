@@ -44,19 +44,59 @@ def _preparar_perfil_pulse(log: Callable[[str], None]) -> None:
             f"({dono}). Feche essa sessão antes de iniciar outra."
         )
 
+    caminho_processo = Path("/proc") / str(pid)
     try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        pass
+        argumentos = (caminho_processo / "cmdline").read_bytes()
+    except FileNotFoundError:
+        # O PID gravado no link já não existe; é seguro remover o lock órfão.
+        argumentos = b""
     except PermissionError:
         raise RuntimeError(
-            f"O perfil do Jadlog Pulse ainda está em uso pelo processo {pid}. "
-            "Feche a janela Chromium correspondente antes de tentar novamente."
+            f"Não consegui verificar o processo {pid} que consta no lock do "
+            "perfil do Jadlog Pulse. Feche a janela Chromium correspondente "
+            "ou tente novamente com as mesmas permissões do processo."
         ) from None
-    else:
+
+    argumentos_processo = [
+        argumento.decode(errors="replace")
+        for argumento in argumentos.split(b"\0")
+        if argumento
+    ]
+    perfil_esperado = str(PERFIL_JADLOG_PULSE.resolve())
+    perfil_informado = None
+    for indice, argumento in enumerate(argumentos_processo):
+        if argumento.startswith("--user-data-dir="):
+            perfil_informado = argumento.split("=", 1)[1]
+            break
+        if argumento == "--user-data-dir" and indice + 1 < len(argumentos_processo):
+            perfil_informado = argumentos_processo[indice + 1]
+            break
+
+    if perfil_informado:
+        try:
+            processo_usa_perfil = (
+                str(Path(perfil_informado).resolve()) == perfil_esperado
+            )
+        except OSError:
+            processo_usa_perfil = False
+        if processo_usa_perfil:
+            raise RuntimeError(
+                f"O perfil do Jadlog Pulse ainda está em uso pelo processo {pid}. "
+                "Feche a janela Chromium correspondente antes de tentar novamente."
+            )
+        log(
+            f"O PID {pid} do lock foi reutilizado por outro processo; "
+            "ele não está usando o perfil do Pulse."
+        )
+    elif argumentos_processo:
+        log(
+            f"O processo {pid} não está usando o perfil do Pulse; "
+            "removendo o lock órfão."
+        )
+    elif argumentos:
         raise RuntimeError(
-            f"O perfil do Jadlog Pulse ainda está em uso pelo processo {pid}. "
-            "Feche a janela Chromium correspondente antes de tentar novamente."
+            f"Não consegui confirmar se o processo {pid} está usando o perfil "
+            "do Jadlog Pulse. Feche a janela Chromium correspondente e tente novamente."
         )
 
     for nome in ("SingletonLock", "SingletonCookie", "SingletonSocket"):

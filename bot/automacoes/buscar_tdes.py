@@ -181,8 +181,10 @@ def formatar_descricoes(
 def salvar_resultado(
     df: pd.DataFrame,
     nome_arquivo: str = "tdes",
+    pasta_resultados: Path | None = None,
 ) -> Path:
-    PASTA_RESULTADOS.mkdir(
+    pasta = pasta_resultados or PASTA_RESULTADOS
+    pasta.mkdir(
         parents=True,
         exist_ok=True,
     )
@@ -196,10 +198,7 @@ def salvar_resultado(
         + ".xlsx"
     )
 
-    caminho = (
-        PASTA_RESULTADOS
-        / nome
-    )
+    caminho = pasta / nome
 
     df.to_excel(
         caminho,
@@ -274,6 +273,7 @@ def executar_busca_tdes(
     *,
     ctes: list[str] | None = None,
     nome_arquivo: str = "tdes",
+    pasta_resultados: Path | None = None,
 ) -> dict:
     validar_env()
 
@@ -506,9 +506,11 @@ def executar_busca_tdes(
         ]
     ]
 
+    pasta = pasta_resultados or PASTA_RESULTADOS
     caminho = salvar_resultado(
         resultado,
         nome_arquivo=nome_arquivo,
+        pasta_resultados=pasta,
     )
 
     arquivo_erros = None
@@ -532,7 +534,7 @@ def executar_busca_tdes(
 
         arquivo_erros = salvar_planilha_reimportacao(
             erros,
-            PASTA_RESULTADOS,
+            pasta,
             f"{nome_arquivo}_erros_reimportar",
             colunas_texto=(
                 "CTE",
@@ -564,6 +566,7 @@ def executar_busca_tdes_por_ctes(
     log: Callable[[str], None] = print,
     *,
     nome_arquivo: str = "termo_irregularidade",
+    pasta_resultados: Path | None = None,
 ) -> dict:
     """Consulta os TDEs dos CTEs recebidos sem aplicar filtro de peso."""
     return executar_busca_tdes(
@@ -571,4 +574,5 @@ def executar_busca_tdes_por_ctes(
         log=log,
         ctes=ctes,
         nome_arquivo=nome_arquivo,
+        pasta_resultados=pasta_resultados,
     )

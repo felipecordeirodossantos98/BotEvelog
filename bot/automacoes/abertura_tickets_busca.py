@@ -37,6 +37,7 @@ from servicos.portal_franqueado import (
     normalizar_texto_portal as _normalizar,
     preencher_editor_solicitacao,
     registrar_solicitacao_existente,
+    localizar_campo_pesquisa_solicitacoes,
     selecionar_opcao_portal,
     selecionar_opcao_portal_async,
     verificar_disponibilidade_criacao_ticket,
@@ -143,6 +144,8 @@ Atenciosamente,""",
 }
 PRAZO_VERIFICACAO_STATUS_REMESSA_MS = 2_000
 PRAZO_CONSULTA_PAINEL_CHAMADOS_S = 30
+SESSOES_CONSULTA_PAINEL_CHAMADOS = 1
+PRAZO_VERIFICACAO_DUPLICIDADE_PORTAL_MS = 5_000
 PORTAL_ABAS_SIMULTANEAS = 5
 
 
@@ -1446,49 +1449,68 @@ def _extrair_ids_ticket_linha(linha) -> list[str]:
 
 
 def _consultar_cte_painel_chamados(page, cte: str) -> dict[str, object]:
-    """Busca o CTE em Minhas solicitações, independente do assunto do ticket."""
+    """Busca o CTE no formulário de solicitações do Zendesk."""
     _fechar_dialogo_filtros_painel(page, cte)
-    busca = page.get_by_role(
-        "searchbox", name="Buscar solicitações", exact=True
-    )
-    aguardar_elemento_unico(busca, "campo Buscar solicitações")
-    busca.fill(cte, timeout=60_000)
-    page.get_by_role("button", name="Filtrar", exact=True).click(timeout=60_000)
+    busca = localizar_campo_pesquisa_solicitacoes(page)
+    if busca is None:
+        campos = page.locator("input").evaluate_all(
+            "elementos => elementos.map(e => ({type: e.type, id: e.id, "
+            "name: e.name, ariaLabel: e.getAttribute('aria-label'), "
+            "placeholder: e.placeholder, visivel: !!(e.offsetWidth || "
+            "e.offsetHeight || e.getClientRects().length)}))"
+        )
+        raise RuntimeError(
+            "Não localizei um campo de pesquisa visível na tela Solicitações. "
+            f"Campos encontrados: {campos}"
+        )
+    aguardar_elemento_unico(busca, "campo de pesquisa de solicitações", timeout=5_000)
+    linhas = page.locator("table tbody tr")
+    consulta_anterior = busca.input_value()
 
-    cte_normalizado = re.sub(r"\D", "", cte)
+    def assinatura_resultados() -> tuple[str, ...]:
+        return tuple(
+            " ".join(linha.inner_text(timeout=2_000).split())
+            for linha in linhas.all()
+        )
+
+    resultados_anteriores = assinatura_resultados()
+    busca.fill(cte, timeout=60_000)
+    busca.press("Enter", timeout=60_000)
+
+    # O formulário filtra a tabela dentro da própria página. Aguarda a lista
+    # mudar para não interpretar como resultado os tickets da consulta anterior.
     prazo_final = time.monotonic() + PRAZO_CONSULTA_PAINEL_CHAMADOS_S
+    resultados_atuais = resultados_anteriores
     while time.monotonic() < prazo_final:
-        texto_pagina = _normalizar(page.locator("body").inner_text(timeout=5_000))
-        marcador = texto_pagina.rfind("ENCONTRADOS PARA")
-        if marcador >= 0 and cte_normalizado in re.sub(
-            r"\D", "", texto_pagina[marcador:]
-        ):
+        resultados_atuais = assinatura_resultados()
+        if resultados_atuais != resultados_anteriores:
+            break
+        if consulta_anterior.strip() == cte:
+            page.wait_for_timeout(750)
             break
         page.wait_for_timeout(250)
     else:
         raise RuntimeError(
-            f"A busca do Painel Chamados não concluiu em "
-            f"{PRAZO_CONSULTA_PAINEL_CHAMADOS_S}s para o CTE {cte}."
+            f"A busca por {cte} não atualizou a lista de solicitações em "
+            f"{PRAZO_CONSULTA_PAINEL_CHAMADOS_S}s."
         )
 
     ticket_ids: set[str] = set()
-    encontrou = False
-    linhas = page.get_by_role("row")
+    encontrou_aberto = False
     for indice in range(linhas.count()):
         linha = linhas.nth(indice)
-        textos_linha = linha.get_by_role("cell").all_text_contents()
-        ctes_linha = {
-            re.sub(r"\D", "", texto)
-            for texto in textos_linha
-            if re.sub(r"\D", "", texto)
-        }
-        if cte_normalizado not in ctes_linha:
+        status = linha.locator('[data-test-id="table-cell-status"]')
+        if not status.count():
             continue
-        encontrou = True
+        texto_status = _normalizar(status.inner_text(timeout=2_000))
+        if not texto_status.startswith("ABERTO"):
+            continue
+        encontrou_aberto = True
         ticket_ids.update(_extrair_ids_ticket_linha(linha))
 
     return {
-        "encontrou": encontrou,
+        # Somente ticket com status Aberto retira o pedido da fila de envio.
+        "encontrou": encontrou_aberto,
         "ticket_ids": sorted(ticket_ids),
     }
 
@@ -2213,20 +2235,10 @@ async def _preencher_solicitacao_async(
         return existente
 
     gatilho_busca = page.locator('[id="id:1--trigger"]')
-    placeholder_busca = gatilho_busca.get_by_text(
-        "-Selecionar uma opção", exact=True
-    )
-    if placeholder_busca.count() == 1:
-        try:
-            await placeholder_busca.click(timeout=5_000)
-        except PlaywrightAsyncTimeoutError:
-            log(
-                "O placeholder mapeado do campo Assunto não recebeu o clique; "
-                "acionando diretamente o gatilho mapeado id:1--trigger."
-            )
-            await gatilho_busca.click(timeout=5_000, force=True)
-    else:
-        await gatilho_busca.click(timeout=5_000, force=True)
+    # Clique diretamente no gatilho: o placeholder também pode existir na
+    # lista aberta e a consulta de contagem já gerou coroutine sem await em
+    # execuções com código antigo recarregado pelo Streamlit.
+    await gatilho_busca.click(timeout=5_000, force=True)
     await page.get_by_role("option", name="Busca", exact=True).click(timeout=60_000)
     await confirmar_campo_portal_async(page, "Assunto", log)
     opcao_uf = await selecionar_opcao_portal_async(page, "Região", uf)
@@ -2274,8 +2286,13 @@ async def _preencher_solicitacao_async(
         if not preenchido:
             raise RuntimeError("Não localizei editor visível da solicitação.")
     await confirmar_campo_portal_async(page, "descrição da solicitação", log)
-    log(f"CTE {cte}: formulário preenchido; aguardando aviso de duplicidade até 60s.")
-    existente = await verificar_solicitacao_aberta_async(page, cte, PRAZO_VERIFICACAO_TICKET_ABERTO_MS)
+    log(
+        f"CTE {cte}: formulário preenchido; verificando aviso de duplicidade por até "
+        f"{PRAZO_VERIFICACAO_DUPLICIDADE_PORTAL_MS // 1000}s."
+    )
+    existente = await verificar_solicitacao_aberta_async(
+        page, cte, PRAZO_VERIFICACAO_DUPLICIDADE_PORTAL_MS
+    )
     if existente:
         existente["Destino usado no Portal"] = destino_portal
         return existente
@@ -2508,7 +2525,12 @@ async def _login_fraction_async(page, log):
         return
     await campo_usuario.fill(FRACTION_USER)
     await page.get_by_role("textbox", name="Senha", exact=True).fill(FRACTION_PASSWORD)
-    await page.get_by_role("button", name="Login", exact=True).click()
+    botao_login = page.get_by_role("button", name="Login", exact=True)
+    await botao_login.wait_for(state="visible", timeout=30_000)
+    # Em algumas guias o botão do Fraction fica fora da viewport reportada pelo
+    # Chromium. O clique DOM mantém o submit do formulário sem depender da área
+    # visível/interação por mouse.
+    await botao_login.evaluate("botao => botao.click()")
     await page.wait_for_function(
         """() => document.body?.innerText.includes("Login ou senha inválidos.") ||
           Array.from(document.querySelectorAll("a,[role=link]"))
@@ -2785,7 +2807,6 @@ def executar_automacao(
     atualizar_progresso: Callable[[str, int, int], None] | None = None,
     cliente: str = "Decathlon",
     ctes_forcados: list[str] | set[str] | None = None,
-    antes_atualizacao_geral: Callable[[], None] | None = None,
 ) -> tuple[pd.DataFrame, Path]:
     """Consulta tickets existentes, abre os ausentes e registra Busca no Fraction."""
     EVENTO_LIMITE_SOLICITACOES.clear()
@@ -3097,7 +3118,7 @@ def executar_automacao(
 
     if fila_consulta:
         quantidade_sessoes_consulta = min(
-            ABERTURA_TICKETS_BUSCA_SESSOES_SIMULTANEAS,
+            SESSOES_CONSULTA_PAINEL_CHAMADOS,
             len(fila_consulta),
         )
         lotes_consulta = [
@@ -3297,7 +3318,7 @@ def executar_automacao(
                 async with async_playwright() as playwright:
                     browser = await playwright.chromium.launch(
                         headless=False,
-                        slow_mo=SLOW_MO_MS,
+                        slow_mo=0,
                         args=["--start-maximized"],
                     )
                     context = await browser.new_context(no_viewport=True)
@@ -3459,8 +3480,6 @@ def executar_automacao(
             f"{caminho_sem_unidade}"
         )
     log(f"Relatório final salvo em: {caminho_relatorio}")
-    if antes_atualizacao_geral:
-        antes_atualizacao_geral()
     log("===== ATUALIZAÇÃO GERAL DE TICKETS ABERTOS =====")
     if atualizar_progresso:
         atualizar_progresso("TICKETS_ABERTOS", 0, 0)

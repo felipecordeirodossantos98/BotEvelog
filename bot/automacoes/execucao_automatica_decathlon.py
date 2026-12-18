@@ -81,14 +81,14 @@ def executar_ciclo_decathlon(
             atualizar_progresso(fase, atual, total)
 
     progresso("PULSE", 0, 1)
-    log("Etapa 1/5: baixando o relatório do Jadlog Pulse.")
+    log("Etapa 1/6: baixando o relatório do Jadlog Pulse.")
     caminho_pulse = executar_teste_jadlog_pulse(
         log=log,
         solicitar_token=solicitar_token,
         aguardar_fechamento=lambda: None,
     )
 
-    log("Etapa 2/5: lendo todos os pedidos do relatório de sete dias do Pulse.")
+    log("Etapa 2/6: lendo todos os pedidos do relatório de sete dias do Pulse.")
     pulse = pd.read_excel(caminho_pulse, dtype=str).fillna("")
     colunas_normalizadas = {str(coluna).strip().upper(): coluna for coluna in pulse.columns}
     faltantes = COLUNAS_PULSE - set(colunas_normalizadas)
@@ -187,7 +187,7 @@ def executar_ciclo_decathlon(
 
     progresso("ATUALIZACAO_COMPLETA", 0, len(entrada_completa))
     log(
-        "Etapa 3/5: atualizando todos os CTEs da base que não estão ENTREGUE."
+        "Etapa 3/6: atualizando todos os CTEs da base que não estão ENTREGUE."
     )
     if len(entrada_completa):
         resultado_completo = executar_extracao(
@@ -246,7 +246,7 @@ def executar_ciclo_decathlon(
     )
 
     progresso("SALVAR_BASE", 0, 1)
-    log("Etapa 4/5: salvando a base reconciliada após validar os CTEs retornados.")
+    log("Etapa 4/6: salvando a base reconciliada após validar os CTEs retornados.")
     backup = caminho_base.with_suffix(".xlsx.bak")
     temporario = caminho_base.with_suffix(".xlsx.tmp")
     shutil.copy2(caminho_base, backup)
@@ -266,33 +266,32 @@ def executar_ciclo_decathlon(
         f"Cópia de segurança: {backup}"
     )
 
+    progresso("ABERTURA_ATRASOS", 0, 1)
+    log("Etapa 5/6: abrindo tickets de atraso antes de iniciar a fila de buscas.")
+
+    def progresso_atrasos(fase: str, atual: int, total: int) -> None:
+        progresso(f"ATRASOS_{fase}", atual, total)
+
+    try:
+        _resultado_atrasos, caminho_atrasos = executar_abertura_atrasos(
+            log=log,
+            atualizar_progresso=progresso_atrasos,
+            caminho_base=caminho_base,
+        )
+        log(f"Relatório da abertura de tickets de atraso: {caminho_atrasos}")
+    except Exception as erro:
+        log(
+            "Não foi possível concluir a abertura de tickets de atraso; "
+            "o ciclo continuará para a fila de buscas: "
+            f"{type(erro).__name__}: {erro}"
+        )
+
     progresso("ABERTURA_BUSCAS", 0, 1)
-    log("Etapa 5/5: iniciando a abertura de buscas sobre a base atualizada.")
+    log("Etapa 6/6: iniciando a abertura de buscas sobre a base atualizada.")
     tabela_buscas = carregar_planilha_abertura_busca(caminho_base)
 
     def progresso_buscas(fase: str, atual: int, total: int) -> None:
         progresso(f"BUSCAS_{fase}", atual, total)
-
-    def executar_atrasos_antes_atualizacao_geral() -> None:
-        progresso("ABERTURA_ATRASOS", 0, 1)
-        log("Executando abertura de tickets de atraso antes da atualização geral de tickets.")
-
-        def progresso_atrasos(fase: str, atual: int, total: int) -> None:
-            progresso(f"ATRASOS_{fase}", atual, total)
-
-        try:
-            _resultado_atrasos, caminho_atrasos = executar_abertura_atrasos(
-                log=log,
-                atualizar_progresso=progresso_atrasos,
-                caminho_base=caminho_base,
-            )
-            log(f"Relatório da abertura de tickets de atraso: {caminho_atrasos}")
-        except Exception as erro:
-            log(
-                "Não foi possível concluir a abertura de tickets de atraso; "
-                "o ciclo continuará para atualizar os tickets gerais: "
-                f"{type(erro).__name__}: {erro}"
-            )
 
     resultado_buscas, caminho_resultado = executar_abertura_buscas(
         tabela_buscas,
@@ -300,7 +299,6 @@ def executar_ciclo_decathlon(
         atualizar_progresso=progresso_buscas,
         cliente="Decathlon",
         ctes_forcados=ctes_forcados,
-        antes_atualizacao_geral=executar_atrasos_antes_atualizacao_geral,
     )
     log(f"Relatório da abertura de buscas: {caminho_resultado}")
     progresso("CONCLUIDO", 1, 1)

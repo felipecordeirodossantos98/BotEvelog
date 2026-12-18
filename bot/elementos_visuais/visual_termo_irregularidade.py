@@ -8,6 +8,9 @@ from automacoes.termos_irregularidade import (
     CAMINHO_BASE_DECATHLON,
     buscar_observacoes_termo_irregularidade,
     carregar_fila_termo_irregularidade,
+    carregar_taxas_tickets_template,
+    salvar_resultado_tickets_template,
+    salvar_taxas_tickets_template,
 )
 from utils.config import FRACTION_PASSWORD, FRACTION_USER
 from utils.interface import (
@@ -21,6 +24,7 @@ from utils.logs import criar_logger_execucao
 
 _CHAVE_RESULTADO = "visual_termo_irregularidade_resultado"
 _CHAVE_TAXAS = "visual_termo_irregularidade_taxas"
+_CHAVE_ARQUIVO_RESULTADO = "visual_termo_irregularidade_arquivo_resultado"
 _PREFIXO_WIDGET_TAXA = "visual_termo_irregularidade_taxa"
 
 
@@ -33,6 +37,13 @@ def _exportar_resultado(tabela: pd.DataFrame) -> bytes:
 def renderizar_termo_irregularidade() -> None:
     st.subheader("Templates de Termo de Irregularidade")
     faltantes = avisar_variaveis_faltantes("buscar_tdes")
+
+    if _CHAVE_TAXAS not in st.session_state:
+        try:
+            st.session_state[_CHAVE_TAXAS] = carregar_taxas_tickets_template()
+        except Exception as erro:
+            error(f"Não foi possível carregar o estado das taxas: {erro}")
+            return
 
     try:
         fila = carregar_fila_termo_irregularidade()
@@ -61,10 +72,10 @@ def renderizar_termo_irregularidade() -> None:
         key="visual_termo_irregularidade_buscar",
     ):
         feedback, log_visual = criar_painel_execucao(
-            "logs_termo_irregularidade"
+            "logs_tickets_de_template"
         )
         log, _ = criar_logger_execucao(
-            "termo_irregularidade",
+            "tickets_de_template",
             log_visual,
         )
         log("Consulta de observações de termo de irregularidade iniciada.")
@@ -104,6 +115,9 @@ def renderizar_termo_irregularidade() -> None:
     tabela_resultado = st.session_state.get(_CHAVE_RESULTADO)
     if tabela_resultado is None:
         return
+    arquivo_salvo = st.session_state.get(_CHAVE_ARQUIVO_RESULTADO)
+    if arquivo_salvo:
+        st.caption(f"Último resultado salvo: {arquivo_salvo}")
 
     tabela = tabela_resultado.copy()
     taxas = dict(st.session_state.get(_CHAVE_TAXAS, {}))
@@ -184,6 +198,9 @@ def renderizar_termo_irregularidade() -> None:
             if valor is not None:
                 taxas[str(pedido["CTE"])] = round(float(valor), 2)
         st.session_state[_CHAVE_TAXAS] = taxas
+        salvar_taxas_tickets_template(taxas)
+        arquivo_resultado = salvar_resultado_tickets_template(tabela, taxas)
+        st.session_state[_CHAVE_ARQUIVO_RESULTADO] = str(arquivo_resultado)
         st.rerun()
 
     exportar = tabela.copy()

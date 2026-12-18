@@ -27,6 +27,7 @@ from servicos.portal_franqueado import (
     confirmar_campo_portal_async,
     normalizar_destino_para_pesquisa,
     normalizar_texto_portal as _normalizar,
+    selecionar_opcao_portal_async,
     verificar_limite_solicitacoes_async,
     verificar_solicitacao_aberta_async,
 )
@@ -532,14 +533,12 @@ async def _preencher_atraso(page, linha: pd.Series, numero: int, log: Callable[[
             registro.registrar(cte, ticket_id)
         return {"Ticket ID": ticket_id, "Resultado": str(existente.get("Resultado do ticket") or "Solicitação existente")}
 
-    # Segue os gatilhos mapeados no formulário de atraso. O placeholder nth(3)
-    # corresponde ao campo Assunto nessa tela; após escolhê-lo, o mesmo
-    # placeholder passa a ser o campo Região.
-    placeholders = page.locator("div").filter(has_text=re.compile(r"^-Selecionar uma opção$"))
-    assunto_gatilho = placeholders.nth(3)
-    await assunto_gatilho.wait_for(state="visible", timeout=30_000)
-    await assunto_gatilho.click(timeout=30_000)
-    assunto = page.get_by_text("Atraso na entrega", exact=True)
+    # Usa os gatilhos estáveis do formulário; procurar o placeholder em toda a
+    # página também encontra a cópia dentro da lista de opções aberta.
+    gatilho_assunto = page.locator('[id="id:1--trigger"]')
+    await gatilho_assunto.wait_for(state="visible", timeout=30_000)
+    await gatilho_assunto.click(timeout=10_000, force=True)
+    assunto = page.get_by_role("option", name="Atraso na entrega", exact=True)
     await assunto.wait_for(state="visible", timeout=30_000)
     if await assunto.count() != 1:
         raise RuntimeError("A opção 'Atraso na entrega' está ambígua no formulário.")
@@ -550,31 +549,11 @@ async def _preencher_atraso(page, linha: pd.Series, numero: int, log: Callable[[
     rotulo_uf = OPCOES_REGIAO_POR_UF.get(uf_normalizada)
     if not rotulo_uf:
         raise ValueError(f"UF '{uf}' não tem opção de Região mapeada no portal.")
-    placeholders = page.locator("div").filter(has_text=re.compile(r"^-Selecionar uma opção$"))
-    regiao_gatilho = placeholders.nth(3)
-    await regiao_gatilho.wait_for(state="visible", timeout=30_000)
-    await regiao_gatilho.click(timeout=30_000)
-    opcao_uf = page.get_by_text(rotulo_uf, exact=True)
-    await opcao_uf.wait_for(state="visible", timeout=30_000)
-    if await opcao_uf.count() != 1:
-        raise RuntimeError(f"A opção de Região '{rotulo_uf}' está ambígua.")
-    await opcao_uf.click(timeout=30_000)
-    uf_selecionada = rotulo_uf
+    uf_selecionada = await selecionar_opcao_portal_async(
+        page, "Região", uf_normalizada
+    )
     await confirmar_campo_portal_async(page, "Região", log)
 
-    placeholder_franquia = page.get_by_text("-Selecionar uma opção", exact=True)
-    await placeholder_franquia.wait_for(state="visible", timeout=30_000)
-    if await placeholder_franquia.count() != 1:
-        raise RuntimeError("O placeholder do campo Franquia não é único.")
-    await placeholder_franquia.click(timeout=30_000)
-    campo_franquia = page.get_by_role("combobox", name="Franquia", exact=True)
-    await campo_franquia.wait_for(state="visible", timeout=60_000)
-    await campo_franquia.fill(destino, timeout=60_000)
-    opcoes_franquia = page.get_by_role("option")
-    await opcoes_franquia.first.wait_for(state="visible", timeout=30_000)
-    textos_franquia = [
-        texto.strip() for texto in await opcoes_franquia.all_text_contents() if texto.strip()
-    ]
     destino_normalizado = _normalizar(destino)
     destino_sem_numero = re.sub(r"\s+\d+$", "", destino_normalizado)
 
@@ -586,17 +565,14 @@ async def _preencher_atraso(page, linha: pd.Series, numero: int, log: Callable[[
             or opcao_normalizada.startswith(f"{destino_sem_numero} (")
         )
 
-    correspondencias = [
-        texto for texto in textos_franquia
-        if corresponde_destino(texto)
-    ]
-    if len(correspondencias) != 1:
+    franquia_selecionada = await selecionar_opcao_portal_async(
+        page, "Franquia", destino
+    )
+    if not corresponde_destino(franquia_selecionada):
         raise RuntimeError(
-            f"Esperava uma opção de Franquia para '{destino}', encontrei "
-            f"{len(correspondencias)}: {'; '.join(textos_franquia)}"
+            f"A Franquia selecionada '{franquia_selecionada}' não corresponde "
+            f"ao destino '{destino}'."
         )
-    franquia_selecionada = correspondencias[0]
-    await page.get_by_role("option", name=franquia_selecionada, exact=True).click(timeout=30_000)
     await confirmar_campo_portal_async(page, "Franquia", log)
 
     principal = page.get_by_role("main")
@@ -702,7 +678,11 @@ async def _executar_portal(fila: pd.DataFrame, log: Callable[[str], None], progr
     limite_guias = min(ABERTURA_TICKETS_BUSCA_SESSOES_SIMULTANEAS, len(fila_nova))
     resultados: list[dict[str, str] | None] = [None] * len(fila_nova)
     async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch(headless=False, slow_mo=SLOW_MO_MS, args=["--start-minimized"])
+        browser = await playwright.chromium.launch(
+            headless=False,
+            slow_mo=0,
+            args=["--start-minimized"],
+        )
         context = await browser.new_context(no_viewport=True)
         try:
             paginas = []

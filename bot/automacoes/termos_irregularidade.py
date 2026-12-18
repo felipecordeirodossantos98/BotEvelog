@@ -2,18 +2,94 @@
 
 from __future__ import annotations
 
+import json
 import re
 import unicodedata
+from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
 import pandas as pd
 
 from automacoes.buscar_tdes import executar_busca_tdes_por_ctes
-from utils.config import BASE_DECATHLON
+from utils.config import (
+    ARQUIVO_TAXAS_TICKETS_TEMPLATE,
+    BASE_DECATHLON,
+    ESTADO_TICKETS_TEMPLATE,
+    LOGS_TICKETS_TEMPLATE,
+    RESULTADOS_TICKETS_TEMPLATE,
+)
 
 
 CAMINHO_BASE_DECATHLON = BASE_DECATHLON / "base_decathlon.xlsx"
+
+
+def preparar_pastas_tickets_template() -> None:
+    """Garante as pastas próprias da automação de termos de irregularidade."""
+    for pasta in (
+        ESTADO_TICKETS_TEMPLATE,
+        LOGS_TICKETS_TEMPLATE,
+        RESULTADOS_TICKETS_TEMPLATE,
+    ):
+        pasta.mkdir(parents=True, exist_ok=True)
+
+
+def carregar_taxas_tickets_template() -> dict[str, float]:
+    preparar_pastas_tickets_template()
+    if not ARQUIVO_TAXAS_TICKETS_TEMPLATE.is_file():
+        return {}
+    with ARQUIVO_TAXAS_TICKETS_TEMPLATE.open(encoding="utf-8") as arquivo:
+        dados = json.load(arquivo)
+    if not isinstance(dados, dict):
+        raise ValueError("O estado salvo das taxas de template está inválido.")
+    taxas: dict[str, float] = {}
+    for cte, valor in dados.items():
+        cte_normalizado = _normalizar_cte(cte)
+        if not cte_normalizado:
+            continue
+        try:
+            taxa = round(float(valor), 2)
+        except (TypeError, ValueError):
+            continue
+        if taxa >= 0:
+            taxas[cte_normalizado] = taxa
+    return taxas
+
+
+def salvar_taxas_tickets_template(taxas: dict[str, float]) -> None:
+    preparar_pastas_tickets_template()
+    dados: dict[str, float] = {}
+    for cte, valor in taxas.items():
+        chave = _normalizar_cte(cte)
+        try:
+            taxa = round(float(valor), 2)
+        except (TypeError, ValueError):
+            continue
+        if chave and taxa >= 0:
+            dados[chave] = taxa
+    temporario = ARQUIVO_TAXAS_TICKETS_TEMPLATE.with_suffix(".tmp")
+    temporario.write_text(
+        json.dumps(dados, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+    )
+    temporario.replace(ARQUIVO_TAXAS_TICKETS_TEMPLATE)
+
+
+def salvar_resultado_tickets_template(
+    tabela: pd.DataFrame,
+    taxas: dict[str, float],
+) -> Path:
+    preparar_pastas_tickets_template()
+    resultado = tabela.copy()
+    resultado["Valor da taxa (R$)"] = resultado["CTE"].map(taxas)
+    base_nome = f"termo_irregularidade_{datetime.now():%Y-%m-%d_%H-%M-%S}"
+    caminho = RESULTADOS_TICKETS_TEMPLATE / f"{base_nome}.xlsx"
+    sequencia = 2
+    while caminho.exists():
+        caminho = RESULTADOS_TICKETS_TEMPLATE / f"{base_nome}_{sequencia}.xlsx"
+        sequencia += 1
+    resultado.to_excel(caminho, index=False, engine="openpyxl")
+    return caminho
 
 
 def _normalizar_texto(valor: object) -> str:
@@ -33,6 +109,7 @@ def carregar_fila_termo_irregularidade(
     caminho: Path | str | None = None,
 ) -> pd.DataFrame:
     """Carrega a fila Decathlon com CUSTODIA e TERMO DE IRREGULARIDADE."""
+    preparar_pastas_tickets_template()
     origem = Path(caminho) if caminho else CAMINHO_BASE_DECATHLON
     if not origem.is_file():
         raise FileNotFoundError(f"Base Decathlon não encontrada: {origem}")
@@ -107,6 +184,7 @@ def buscar_observacoes_termo_irregularidade(
         ctes,
         log=log,
         nome_arquivo="termo_irregularidade",
+        pasta_resultados=RESULTADOS_TICKETS_TEMPLATE,
     )
     dados_coleta = resultado["resultado"][[
         "CTE",

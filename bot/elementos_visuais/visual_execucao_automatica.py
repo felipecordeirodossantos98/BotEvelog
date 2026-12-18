@@ -723,14 +723,14 @@ def renderizar_execucao_automatica() -> None:
                     False,
                 ),
                 (
-                    "Tickets encontrados na pesquisa",
-                    ARQUIVO_REGISTRO_PESQUISAS_TICKETS_ATRASO,
+                    "Observações no Fraction",
+                    ARQUIVO_REGISTRO_OBSERVACOES_TICKETS_ATRASO,
                     PLANILHA_TICKETS_ABERTOS_DECATHLON,
                     False,
                 ),
                 (
-                    "Observações no Fraction",
-                    ARQUIVO_REGISTRO_OBSERVACOES_TICKETS_ATRASO,
+                    "Tickets encontrados na pesquisa",
+                    ARQUIVO_REGISTRO_PESQUISAS_TICKETS_ATRASO,
                     PLANILHA_TICKETS_ABERTOS_DECATHLON,
                     False,
                 ),

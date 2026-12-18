@@ -2,10 +2,15 @@
 
 import argparse
 import re
+import sys
 import time
 import unicodedata
 from datetime import date, datetime
 from pathlib import Path
+
+BOT_ROOT = Path(__file__).resolve().parents[1]
+if str(BOT_ROOT) not in sys.path:
+    sys.path.insert(0, str(BOT_ROOT))
 
 import pandas as pd
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
@@ -17,6 +22,7 @@ from servicos.fraction import (
     preencher_observacao_fraction,
     recuperar_sessao_fraction,
 )
+from servicos.portal_franqueado import abrir_sessao_portal
 from utils.config import (
     PORTAL_DO_FRANQUEADO_PASSWORD,
     PORTAL_DO_FRANQUEADO_USER,
@@ -731,58 +737,11 @@ def main() -> None:
 
     fila_fraction: list[tuple[object, str, str]] = []
     with sync_playwright() as playwright:
-        browser = playwright.chromium.launch(headless=False)
-        page = browser.new_page()
-        page.set_default_timeout(60_000)
-        page.set_default_navigation_timeout(180_000)
-
-        print("Abrindo Portal do Franqueado...")
-        page.goto(
-            URL_PORTAL_DO_FRANQUEADO,
-            wait_until="domcontentloaded",
-            timeout=180_000,
-        )
-
-        print("Preenchendo usuário...")
-        campo_email = page.get_by_role("textbox", name="E-mail", exact=True)
-        _aguardar_elemento_unico(campo_email, "campo E-mail")
-        campo_email.fill(PORTAL_DO_FRANQUEADO_USER, timeout=60_000)
-
-        print("Preenchendo senha...")
-        campo_senha = page.get_by_role("textbox", name="Senha", exact=True)
-        _aguardar_elemento_unico(campo_senha, "campo Senha")
-        campo_senha.fill(PORTAL_DO_FRANQUEADO_PASSWORD, timeout=60_000)
-
-        print("Enviando login...")
-        botao_entrar = page.get_by_role("button", name="ENTRAR", exact=True)
-        _aguardar_elemento_unico(botao_entrar, "botão ENTRAR")
-        botao_entrar.click(timeout=60_000)
-        print("Fechando o alerta...")
-        page.locator("#img-alerta").click(timeout=60_000)
-        print("Abrindo o menu...")
-        page.get_by_role("img").nth(3).click(timeout=60_000)
-        print("Passando o mouse sobre Atendimento...")
-        page.get_by_role("link", name="Atendimento", exact=True).hover(
-            timeout=60_000
-        )
-        print("Passando o mouse sobre Matriz...")
-        page.get_by_role("link", name="Matriz", exact=True).hover(
-            timeout=60_000
-        )
-        print("Clicando em Solicitação...")
-        with page.expect_popup(timeout=60_000) as popup_info:
-            botao_solicitacao = page.get_by_role(
-                "link", name="Solicitação", exact=True
-            )
-            _aguardar_elemento_unico(botao_solicitacao, "link Solicitação")
-            botao_solicitacao.click(timeout=60_000)
-        page = popup_info.value
-        page.set_default_timeout(60_000)
-        page.set_default_navigation_timeout(180_000)
-        page.wait_for_load_state("domcontentloaded", timeout=180_000)
-        _aguardar_elemento_unico(
-            page.get_by_role("textbox", name="Número da Remessa", exact=True),
-            "Número da Remessa",
+        print("Abrindo uma sessão do Portal do Franqueado...")
+        browser, context, page = abrir_sessao_portal(
+            playwright,
+            1,
+            print,
         )
         print("Solicitação aberta. Iniciando preenchimento da planilha.")
 
@@ -834,6 +793,7 @@ def main() -> None:
                     _salvar_relatorio_resultados(fila_analisada, caminho_relatorio)
                     break
 
+        context.close()
         browser.close()
         _registrar_observacoes_fraction(
             playwright,
